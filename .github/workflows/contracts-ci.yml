@@ -36,6 +36,7 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Run contract tests
+        working-directory: contracts
         run: cargo test --workspace
 
       - name: Run clippy
@@ -53,7 +54,7 @@ jobs:
       - name: Install Rust stable with rustfmt
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32v1-none
           components: rustfmt
 
       - name: Cache Rust toolchain and Cargo registry
@@ -101,7 +102,7 @@ jobs:
 
       - name: Build all contracts (wasm32)
         working-directory: contracts
-        run: cargo build --target wasm32-unknown-unknown --release
+        run: cargo build --target wasm32v1-none --release
 
       - name: Test identity-registry
         working-directory: contracts/identity-registry
