@@ -2981,10 +2981,8 @@ impl CredentialManager {
         if end >= total {
             env.storage().instance().set(&ISSUER_INDEXED, &true);
             env.storage().instance().remove(&ISSUER_MIGRATION_CURSOR);
-            env.events().publish(
-                (ISSUER, symbol_short!("indexed")),
-                (EVENT_VERSION, total),
-            );
+            env.events()
+                .publish((ISSUER, symbol_short!("indexed")), (EVENT_VERSION, total));
             Ok(0)
         } else {
             env.storage().instance().set(&ISSUER_MIGRATION_CURSOR, &end);

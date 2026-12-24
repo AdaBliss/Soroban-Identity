@@ -758,7 +758,10 @@ mod tests {
         let (env, _admin) = setup();
         with_contract(&env, || {
             // "z6Mk..." style; use a valid base58 payload.
-            let did = String::from_slice(&env, "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
+            let did = String::from_slice(
+                &env,
+                "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            );
             let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
             assert_eq!(doc.id, did);
             assert_eq!(doc.verification_methods.len(), 1);
@@ -828,7 +831,9 @@ mod tests {
         let mut corrupted = addr.clone().into_bytes();
         let last = corrupted.len() - 1;
         corrupted[last] = if corrupted[last] == b'A' { b'B' } else { b'A' };
-        assert!(!is_valid_strkey(&alloc::string::String::from_utf8(corrupted).unwrap()));
+        assert!(!is_valid_strkey(
+            &alloc::string::String::from_utf8(corrupted).unwrap()
+        ));
     }
 
     #[test]
@@ -1220,7 +1225,10 @@ mod tests {
         let (env, _admin) = setup();
         with_contract(&env, || {
             // No 'z' prefix: payload is decoded as-is.
-            let did = String::from_slice(&env, "did:key:6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
+            let did = String::from_slice(
+                &env,
+                "did:key:6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            );
             let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
             assert_eq!(doc.id, did);
             assert_eq!(doc.verification_methods.len(), 1);

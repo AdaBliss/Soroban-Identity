@@ -2,8 +2,8 @@
 #![deny(clippy::all)]
 
 use soroban_sdk::{
-    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short,
-    Address, Bytes, BytesN, Env, Map, String, Symbol, Vec,
+    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, Address,
+    Bytes, BytesN, Env, Map, String, Symbol, Vec,
 };
 use soroban_sdk::xdr::ToXdr;
 
@@ -3101,7 +3101,10 @@ mod tests {
             &env,
             "did:stellar:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         );
-        assert_eq!(client.try_resolve_identity(&did), Err(Ok(ContractError::InvalidDid)));
+        assert_eq!(
+            client.try_resolve_identity(&did),
+            Err(Ok(ContractError::InvalidDid))
+        );
     }
 
     #[test]
@@ -3736,7 +3739,10 @@ mod tests {
     #[test]
     fn test_resolve_identity_not_found() {
         let (env, client) = setup();
-        let did = String::from_str(&env, "did:stellar:GMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSIN");
+        let did = String::from_str(
+            &env,
+            "did:stellar:GMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSIN",
+        );
         let result = client.try_resolve_identity(&did);
         assert_eq!(result, Err(Ok(ContractError::DidNotFound)));
     }
@@ -3772,7 +3778,10 @@ mod tests {
     fn test_update_identity_not_found() {
         let (env, client) = setup();
         let owner = Address::generate(&env);
-        let did = String::from_str(&env, "did:stellar:GMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSIN");
+        let did = String::from_str(
+            &env,
+            "did:stellar:GMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSINGMISSIN",
+        );
         let result = client.try_update_identity(&owner, &did, &sample_hash(&env, 2));
         assert_eq!(result, Err(Ok(ContractError::DidNotFound)));
     }
@@ -3943,7 +3952,12 @@ mod issuer_verification_tests {
         // The credential-manager validates DIDs against this very registry.
         issuers.initialize(&admin, &registry_id);
         registry.set_issuer_registry(&admin, &issuers_id);
-        World { env, admin, registry, issuers }
+        World {
+            env,
+            admin,
+            registry,
+            issuers,
+        }
     }
 
     fn did_for(w: &World) -> Address {
@@ -3988,7 +4002,8 @@ mod issuer_verification_tests {
         let subject = did_for(&w);
 
         assert_eq!(
-            w.registry.try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            w.registry
+                .try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
             Err(Ok(ContractError::UntrustedIssuer))
         );
         assert!(w
@@ -4007,7 +4022,8 @@ mod issuer_verification_tests {
 
         w.issuers.remove_issuer(&issuer);
         assert_eq!(
-            w.registry.try_attest_did(&issuer, &subject, &claim(&w.env, 2)),
+            w.registry
+                .try_attest_did(&issuer, &subject, &claim(&w.env, 2)),
             Err(Ok(ContractError::UntrustedIssuer))
         );
         assert!(w
@@ -4029,7 +4045,8 @@ mod issuer_verification_tests {
     fn test_attest_fails_closed_without_a_registry() {
         let env = Env::default();
         env.mock_all_auths();
-        let registry = IdentityRegistryClient::new(&env, &env.register_contract(None, IdentityRegistry));
+        let registry =
+            IdentityRegistryClient::new(&env, &env.register_contract(None, IdentityRegistry));
         registry.initialize(&Address::generate(&env));
         let issuer = Address::generate(&env);
         let subject = Address::generate(&env);
@@ -4057,11 +4074,13 @@ mod issuer_verification_tests {
         w.registry.set_issuer_registry(&w.admin, &not_a_registry);
 
         assert_eq!(
-            w.registry.try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            w.registry
+                .try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
             Err(Ok(ContractError::IssuerRegistryCallFailed))
         );
         // An address that is not a contract at all behaves the same way.
-        w.registry.set_issuer_registry(&w.admin, &Address::generate(&w.env));
+        w.registry
+            .set_issuer_registry(&w.admin, &Address::generate(&w.env));
         assert_eq!(
             w.registry.try_is_trusted_issuer(&issuer),
             Err(Ok(ContractError::IssuerRegistryCallFailed))
@@ -4073,10 +4092,14 @@ mod issuer_verification_tests {
         let w = world();
         let stranger = Address::generate(&w.env);
         assert_eq!(
-            w.registry.try_set_issuer_registry(&stranger, &Address::generate(&w.env)),
+            w.registry
+                .try_set_issuer_registry(&stranger, &Address::generate(&w.env)),
             Err(Ok(ContractError::Unauthorized))
         );
-        assert_eq!(w.registry.get_issuer_registry(), Some(w.issuers.address.clone()));
+        assert_eq!(
+            w.registry.get_issuer_registry(),
+            Some(w.issuers.address.clone())
+        );
     }
 
     #[test]
@@ -4088,20 +4111,23 @@ mod issuer_verification_tests {
 
         let no_did = Address::generate(&w.env);
         assert_eq!(
-            w.registry.try_attest_did(&issuer, &no_did, &claim(&w.env, 1)),
+            w.registry
+                .try_attest_did(&issuer, &no_did, &claim(&w.env, 1)),
             Err(Ok(ContractError::DidNotFound))
         );
 
         w.registry.deactivate_did(&subject);
         assert_eq!(
-            w.registry.try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            w.registry
+                .try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
             Err(Ok(ContractError::DidDeactivated))
         );
 
         let live_subject = did_for(&w);
         w.registry.deactivate_did(&issuer);
         assert_eq!(
-            w.registry.try_attest_did(&issuer, &live_subject, &claim(&w.env, 1)),
+            w.registry
+                .try_attest_did(&issuer, &live_subject, &claim(&w.env, 1)),
             Err(Ok(ContractError::DidDeactivated))
         );
     }
@@ -4114,14 +4140,16 @@ mod issuer_verification_tests {
         w.issuers.add_issuer(&issuer);
         w.registry.attest_did(&issuer, &subject, &claim(&w.env, 1));
         assert_eq!(
-            w.registry.try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            w.registry
+                .try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
             Err(Ok(ContractError::AttestationAlreadyExists))
         );
         // A different claim, or a different issuer, is fine.
         w.registry.attest_did(&issuer, &subject, &claim(&w.env, 2));
         let second_issuer = did_for(&w);
         w.issuers.add_issuer(&second_issuer);
-        w.registry.attest_did(&second_issuer, &subject, &claim(&w.env, 1));
+        w.registry
+            .attest_did(&second_issuer, &subject, &claim(&w.env, 1));
     }
 
     #[test]
@@ -4151,7 +4179,8 @@ mod issuer_verification_tests {
         w.issuers.add_issuer(&issuer);
         w.registry.pause(&w.admin);
         assert_eq!(
-            w.registry.try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            w.registry
+                .try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
             Err(Ok(ContractError::ContractPaused))
         );
     }

@@ -1010,9 +1010,11 @@ impl RevocationRegistry {
         env.storage()
             .persistent()
             .extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_MAX);
-        env.storage()
-            .persistent()
-            .extend_ttl(&Self::bitmap_key(issuer), TTL_BUMP_THRESHOLD, TTL_MAX);
+        env.storage().persistent().extend_ttl(
+            &Self::bitmap_key(issuer),
+            TTL_BUMP_THRESHOLD,
+            TTL_MAX,
+        );
     }
 
     fn contains_u32(values: &Vec<u32>, needle: u32) -> bool {
