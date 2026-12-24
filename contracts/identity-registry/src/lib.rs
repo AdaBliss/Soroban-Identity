@@ -10,7 +10,9 @@ use soroban_sdk::xdr::ToXdr;
 pub mod recovery;
 pub mod did_resolver;
 
-pub use did_resolver::{DidMethod, ResolvedDid};
+pub mod resolver;
+pub use did_resolver::DidMethod;
+pub use resolver::ResolvedDid;
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 

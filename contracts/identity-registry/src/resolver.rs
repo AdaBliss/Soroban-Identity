@@ -4,26 +4,16 @@
 //! * built-in methods (`soroban`, `web`, `key`) resolved by [`crate::did_resolver`]
 //! * custom methods registered with a plugin address, plus an optional fallback
 //!   chain and a small resolution cache.
-//!
-//! `did:stellar:` is resolved by the registry itself. Any other method is
-//! delegated to a plugin contract registered for the method name; a plugin
-//! must expose `resolve(did: String) -> ResolvedDid`. When the primary
-//! resolver fails, the configured fallback chain of method names is tried in
-//! order. Successful resolutions are validated and cached in temporary
-//! storage for [`crate::DEFAULT_RESOLVER_CACHE_TTL`] ledgers.
 
 extern crate alloc;
 
 use alloc::format;
 use alloc::string::ToString;
 
-use crate::did_resolver::{
-    self, resolve_with_method, symbol_to_string, DidDocument, DidMethod, DidResolver,
-    DidResolverError, ParsedDid, Service,
-};
-use crate::{ContractError, DEFAULT_RESOLVER_CACHE_TTL, MAX_FALLBACK_CHAIN};
+use crate::did_resolver::{resolve_with_method, symbol_to_string, DidDocument, DidMethod, DidResolver, DidResolverError, Service};
+use crate::ContractError;
 use soroban_sdk::{
-    contracttype, symbol_short, Address, Env, IntoVal, InvokeError, Map, String, Symbol, Val, Vec,
+    contracttype, symbol_short, Address, Env, Map, String, Symbol, Vec,
 };
 
 /// A resolved DID together with the method that produced it and the document.
@@ -39,6 +29,8 @@ const RESOLVER_METHODS: Symbol = symbol_short!("RESMETH");
 const RESOLVER_PLUGINS: Symbol = symbol_short!("RESPLUG");
 const RESOLVER_CHAIN: Symbol = symbol_short!("RESCHAIN");
 const RESOLVER_CACHE: Symbol = symbol_short!("RESCACHE");
+
+const MAX_FALLBACK_CHAIN: u32 = 8;
 
 fn methods_storage(env: &Env) -> Vec<Symbol> {
     env.storage()
@@ -176,14 +168,39 @@ pub fn resolve(env: &Env, did: &String) -> Result<ResolvedDid, ContractError> {
     Err(ContractError::UnknownDidMethod)
 }
 
+/// Resolve a DID, falling back through the configured method chain when the
+/// primary resolution fails.
+pub fn resolve_universal(env: &Env, did: &String) -> Result<ResolvedDid, ContractError> {
+    match resolve(env, did) {
+        Ok(resolved) => Ok(resolved),
+        Err(first_error) => {
+            let chain = chain_storage(env);
+            if chain.is_empty() {
+                return Err(first_error);
+            }
+            let (_method, id) =
+                DidResolver::parse_method(env, did).map_err(|_| ContractError::InvalidDid)?;
+            for method in chain.iter() {
+                let method = method.to_string();
+                let id = id.to_string();
+                let candidate = String::from_slice(env, &format!("did:{}:{}", method, id));
+                if let Ok(resolved) = resolve(env, &candidate) {
+                    return Ok(resolved);
+                }
+            }
+            Err(first_error)
+        }
+    }
+}
+
 /// Register a plugin address that can resolve DIDs for `method`.
 pub fn register_plugin(
     env: &Env,
     method: &String,
     handler: &Address,
 ) -> Result<(), ContractError> {
-    if method.is_empty() || method.len() as usize > 32 {
-        return Err(ContractError::ResolverPluginError);
+    if method.is_empty() {
+        return Err(ContractError::InvalidDid);
     }
     let mut plugins = plugins_storage(env);
     plugins.set(method.clone(), handler.clone());
@@ -207,81 +224,8 @@ pub fn get_cached(env: &Env, did: &String) -> Result<ResolvedDid, ContractError>
 
 /// Validate the required fields of a resolved document.
 pub fn validate_document(env: &Env, doc: &ResolvedDid) -> Result<(), ContractError> {
-    did_resolver::parse(&doc.did).map_err(|_| ContractError::InvalidDidDocument)?;
     if doc.did.is_empty() || doc.document.id.is_empty() || doc.document.controller.is_empty() {
         return Err(ContractError::InvalidDidDocument);
     }
     Ok(())
-}
-
-/// Resolves `did` with the resolver for `method` (raw method-name bytes).
-fn resolve_with(
-    env: &Env,
-    did: &String,
-    parsed: &ParsedDid,
-    method: &[u8],
-) -> Result<ResolvedDid, ContractError> {
-    if method == b"stellar" {
-        return did_resolver::resolve_stellar(env, did, parsed);
-    }
-    let name = core::str::from_utf8(method).map_err(|_| ContractError::UnknownDidMethod)?;
-    let handler: Address = env
-        .storage()
-        .instance()
-        .get(&ResolverKey::Plugin(String::from_str(env, name)))
-        .ok_or(ContractError::UnknownDidMethod)?;
-    let args: Vec<Val> = Vec::from_array(env, [did.into_val(env)]);
-    match env.try_invoke_contract::<ResolvedDid, InvokeError>(
-        &handler,
-        &symbol_short!("resolve"),
-        args,
-    ) {
-        Ok(Ok(doc)) => Ok(doc),
-        _ => Err(ContractError::ResolverPluginError),
-    }
-}
-
-/// Resolve a DID, falling back through the configured method chain when the
-/// primary resolution fails.
-pub fn resolve_universal(env: &Env, did: &String) -> Result<ResolvedDid, ContractError> {
-    if let Ok(cached) = get_cached(env, did) {
-        return Ok(cached);
-    }
-    let parsed = did_resolver::parse(did)?;
-
-    let mut result = resolve_with(env, did, &parsed, parsed.method());
-    if result.is_err() {
-        let chain: Vec<String> = env
-            .storage()
-            .instance()
-            .get(&ResolverKey::Fallback)
-            .unwrap_or_else(|| Vec::new(env));
-        if !chain.is_empty() {
-            result = Err(ContractError::DidNotFound);
-            for method in chain.iter() {
-                let len = method.len() as usize;
-                if len == 0 || len > 32 {
-                    continue;
-                }
-                let mut buf = [0u8; 32];
-                method.copy_into_slice(&mut buf[..len]);
-                if &buf[..len] == parsed.method() {
-                    continue;
-                }
-                if let Ok(doc) = resolve_with(env, did, &parsed, &buf[..len]) {
-                    result = Ok(doc);
-                    break;
-                }
-            }
-        }
-    }
-
-    let doc = result?;
-    validate_document(env, &doc)?;
-    let key = ResolverKey::Cache(did.clone());
-    env.storage().temporary().set(&key, &doc);
-    env.storage()
-        .temporary()
-        .extend_ttl(&key, DEFAULT_RESOLVER_CACHE_TTL, DEFAULT_RESOLVER_CACHE_TTL);
-    Ok(doc)
 }

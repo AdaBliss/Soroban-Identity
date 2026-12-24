@@ -1,8 +1,4 @@
 // contracts/identity-registry/src/did_resolver.rs
-//
-// Minimal, `no_std`-safe DID string resolver. The previous implementation
-// relied on `format!`/`to_string` (std-only) and did not compile for the
-// contract target, which broke every fuzz target depending on this crate.
 
 extern crate alloc;
 
@@ -37,28 +33,47 @@ pub struct VerificationMethod {
     pub public_key: Bytes,
 }
 
-const METHODS: Symbol = soroban_sdk::symbol_short!("DIDMETHS");
-const MAX_DID_LEN: u32 = 256;
-
-/// A DID method known to the resolver, e.g. `stellar`.
+/// A service entry in a DID document.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DidMethod {
-    pub name: String,
+pub struct Service {
+    pub id: String,
+    pub service_type: String,
+    pub endpoint: String,
 }
 
-/// Result of resolving a DID string.
+/// A resolved DID document.
 #[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct ResolvedDid {
-    pub did: String,
-    pub method: String,
-    pub document: DidDocument,
-    pub resolved_at: u64,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DidDocument {
+    pub id: String,
+    pub controller: String,
+    pub verification_methods: Vec<VerificationMethod>,
+    pub services: Vec<Service>,
 }
 
-fn stellar(env: &Env) -> DidMethod {
-    DidMethod { name: String::from_str(env, "stellar") }
+/// A versioned snapshot of a DID document.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DidDocumentVersion {
+    /// Monotonically increasing version number, starting at 1.
+    pub version: u32,
+    /// Ledger timestamp at which this version was recorded.
+    pub updated_at: u64,
+    /// The document contents at this version.
+    pub document: DidDocument,
+}
+
+/// Errors produced by the DID resolver.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DidResolverError {
+    UnsupportedDidMethod,
+    MalformedDid,
+    DidMethodAlreadyRegistered,
+    NotFound,
+    /// The DID has been deactivated and can no longer be resolved.
+    DidDeactivated,
 }
 
 /// Storage keys for the DID resolver.
@@ -618,7 +633,6 @@ impl DidResolver {
         let record = Self::lookup_identity(env, &did)?;
         Self::build_identity_document(env, &did, &record)
     }
-    methods
 }
 
 /// Resolve a DID and return the name of the method that handled it alongside
@@ -800,49 +814,435 @@ mod tests {
         let res = DidResolver::resolve_did(&env, did);
         assert_eq!(res, Err(DidResolverError::MalformedDid));
     }
-    let methods = get_methods(env);
-    if methods.contains(method.clone()) {
-        return Err(ContractError::DidMethodAlreadyRegistered);
-    }
-    let mut stored = methods;
-    stored.push_back(method.clone());
-    env.storage().instance().set(&METHODS, &stored);
-    Ok(())
-}
 
-/// Resolve a `did:<method>:<id>` string. Only `did:stellar:<address>` can be
-/// resolved on-chain; other registered methods return `UnsupportedDidMethod`.
-pub fn resolve(env: &Env, did: &String) -> Result<ResolvedDid, ContractError> {
-    let len = did.len();
-    if len == 0 || len > MAX_DID_LEN {
-        return Err(ContractError::InvalidDid);
+    #[test]
+    fn test_malformed_empty_method_and_id() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did::");
+        let res = DidResolver::resolve_did(&env, did);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
     }
-    let mut buf = [0u8; MAX_DID_LEN as usize];
-    let raw = &mut buf[..len as usize];
-    did.copy_into_slice(raw);
 
-    if !raw.starts_with(b"did:") {
-        return Err(ContractError::InvalidDid);
+    #[test]
+    fn test_unsupported_custom_method_not_registered() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:custom:abc");
+        let res = DidResolver::resolve_did(&env, did);
+        assert_eq!(res, Err(DidResolverError::UnsupportedDidMethod));
     }
-    let rest = &raw[4..];
-    let sep = rest.iter().position(|b| *b == b':').ok_or(ContractError::InvalidDid)?;
-    let (method_bytes, id_bytes) = (&rest[..sep], &rest[sep + 1..]);
-    if method_bytes.is_empty() || id_bytes.is_empty() {
-        return Err(ContractError::InvalidDid);
+
+    #[test]
+    fn test_unsupported_method_does_not_cache() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:unknown:12345");
+        let _ = DidResolver::resolve_did(&env, did.clone());
+        // A failed resolution must not populate the cache.
+        let cache_key = DidResolverKey::ResolutionCache(did.clone());
+        assert!(!env.storage().persistent().has(&cache_key));
     }
-    let method_str = core::str::from_utf8(method_bytes).map_err(|_| ContractError::InvalidDid)?;
-    let method = DidMethod { name: String::from_str(env, method_str) };
-    if !get_methods(env).contains(method.clone()) {
-        return Err(ContractError::UnknownDidMethod);
+
+    #[test]
+    fn test_malformed_does_not_cache() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "notadid");
+        let _ = DidResolver::resolve_did(&env, did.clone());
+        let cache_key = DidResolverKey::ResolutionCache(did.clone());
+        assert!(!env.storage().persistent().has(&cache_key));
     }
-    if method_bytes != b"stellar" {
-        return Err(ContractError::UnsupportedDidMethod);
+
+    #[test]
+    fn test_cache_populated_after_resolve() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let cache_key = DidResolverKey::ResolutionCache(did.clone());
+        assert!(!env.storage().persistent().has(&cache_key));
+        let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        assert!(env.storage().persistent().has(&cache_key));
     }
-    // Stellar strkeys are 56 chars starting with G (account) or C (contract).
-    if id_bytes.len() != 56 || !(id_bytes[0] == b'G' || id_bytes[0] == b'C') {
-        return Err(ContractError::InvalidDid);
+
+    #[test]
+    fn test_cache_returns_same_document() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let first = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        let second = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        assert_eq!(first, second);
     }
-    let controller = Address::from_string_bytes(&Bytes::from_slice(env, id_bytes));
-    let document = IdentityRegistry::resolve_did(env.clone(), controller)?;
-    Ok(ResolvedDid { did: did.clone(), method: method.name, document })
+
+    #[test]
+    fn test_clear_cache_removes_entry() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        let cache_key = DidResolverKey::ResolutionCache(did.clone());
+        assert!(env.storage().persistent().has(&cache_key));
+        DidResolver::clear_cache(&env, did.clone());
+        assert!(!env.storage().persistent().has(&cache_key));
+    }
+
+    #[test]
+    fn test_clear_cache_unknown_did_is_noop() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:never-resolved.com");
+        // Clearing a non-existent cache entry must not panic.
+        DidResolver::clear_cache(&env, did.clone());
+        let cache_key = DidResolverKey::ResolutionCache(did.clone());
+        assert!(!env.storage().persistent().has(&cache_key));
+    }
+
+    #[test]
+    fn test_resolve_after_clear_repopulates_cache() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        DidResolver::clear_cache(&env, did.clone());
+        let cache_key = DidResolverKey::ResolutionCache(did.clone());
+        assert!(!env.storage().persistent().has(&cache_key));
+        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        assert_eq!(doc.id, did);
+        assert!(env.storage().persistent().has(&cache_key));
+    }
+
+    #[test]
+    fn test_resolve_soroban_document_fields() {
+        let (env, _admin) = setup();
+        let addr = Address::generate(&env);
+        let did = String::from_slice(&env, &format!("did:soroban:{}", addr.to_string()));
+        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        assert_eq!(doc.id, did);
+        assert_eq!(doc.controller, addr.to_string());
+        assert_eq!(doc.services.len(), 0);
+        let vm = doc.verification_methods.get(0).unwrap();
+        assert_eq!(vm.controller, did);
+        assert_eq!(
+            vm.method_type.to_string(),
+            String::from_slice(&env, "Ed25519VerificationKey2020").to_string()
+        );
+    }
+
+    #[test]
+    fn test_resolve_web_document_fields() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        assert_eq!(doc.controller, did);
+        assert_eq!(doc.verification_methods.len(), 0);
+        let service = doc.services.get(0).unwrap();
+        assert_eq!(
+            service.endpoint.to_string(),
+            String::from_slice(&env, "https://example.com/.well-known/did.json").to_string()
+        );
+    }
+
+    #[test]
+    fn test_resolve_key_invalid_base58() {
+        let (env, _admin) = setup();
+        // '0' and 'O' are not in the base58 alphabet.
+        let did = String::from_slice(&env, "did:key:z0OIl");
+        let res = DidResolver::resolve_did(&env, did);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+    }
+
+    #[test]
+    fn test_deactivated_did_cannot_resolve() {
+        let (env, admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        // Prime the cache.
+        let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        assert!(!DidResolver::is_deactivated(&env, did.clone()));
+
+        DidResolver::deactivate_did(&env, admin, did.clone()).unwrap();
+        assert!(DidResolver::is_deactivated(&env, did.clone()));
+
+        // Cache must be invalidated and resolution must fail.
+        let res = DidResolver::resolve_did(&env, did);
+        assert_eq!(res, Err(DidResolverError::DidDeactivated));
+    }
+
+    #[test]
+    fn test_deactivate_requires_admin() {
+        let (env, _admin) = setup();
+        let caller = Address::generate(&env);
+        let did = String::from_slice(&env, "did:web:example.com");
+        let res = DidResolver::deactivate_did(&env, caller, did.clone());
+        assert!(res.is_err());
+        assert!(!DidResolver::is_deactivated(&env, did));
+    }
+
+    #[test]
+    fn test_record_and_get_history() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+
+        let v1 = DidResolver::record_version(&env, did.clone(), doc.clone()).unwrap();
+        assert_eq!(v1.version, 1);
+        let v2 = DidResolver::record_version(&env, did.clone(), doc.clone()).unwrap();
+        assert_eq!(v2.version, 2);
+
+        let latest = DidResolver::latest_version(&env, did.clone()).unwrap();
+        assert_eq!(latest.version, 2);
+
+        let history = DidResolver::get_history(&env, did.clone()).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.get(0).unwrap().version, 1);
+        assert_eq!(history.get(1).unwrap().version, 2);
+
+        let fetched = DidResolver::get_version(&env, did.clone(), 1).unwrap();
+        assert_eq!(fetched.document.id, did);
+    }
+
+    #[test]
+    fn test_history_not_found() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let res = DidResolver::get_history(&env, did.clone());
+        assert_eq!(res, Err(DidResolverError::NotFound));
+        let res2 = DidResolver::get_version(&env, did, 1);
+        assert_eq!(res2, Err(DidResolverError::NotFound));
+    }
+
+    fn sample_record(env: &Env, did: &String) -> IdentityRecord {
+        let mut vms: Vec<VerificationMethod> = Vec::new(env);
+        vms.push_back(VerificationMethod {
+            id: String::from_slice(env, &format!("{}#keys-1", did.to_string())),
+            method_type: String::from_slice(env, "Ed25519VerificationKey2020"),
+            controller: did.clone(),
+            public_key: Bytes::from_slice(env, &[1u8, 2, 3]),
+        });
+        let mut services: Vec<Service> = Vec::new(env);
+        services.push_back(Service {
+            id: String::from_slice(env, &format!("{}#svc", did.to_string())),
+            service_type: String::from_slice(env, "Messaging"),
+            endpoint: String::from_slice(env, "https://example.com"),
+        });
+        IdentityRecord {
+            owner: Address::generate(env),
+            controller: did.clone(),
+            metadata_hash: Bytes::from_slice(env, &[9u8; 32]),
+            verification_methods: vms,
+            services,
+            version: 1,
+            created_at: 100,
+            updated_at: 200,
+        }
+    }
+
+    #[test]
+    fn test_resolve_identity_ok() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let record = sample_record(&env, &did);
+        DidResolver::store_identity(&env, did.clone(), record).unwrap();
+
+        let doc = DidResolver::resolve_identity(&env, did.clone()).unwrap();
+        assert_eq!(doc.id, did);
+        assert_eq!(doc.controller, did);
+        assert_eq!(doc.verification_methods.len(), 1);
+        assert_eq!(doc.services.len(), 1);
+    }
+
+    #[test]
+    fn test_resolve_identity_unknown() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:unknown.com");
+        let res = DidResolver::resolve_identity(&env, did);
+        assert_eq!(res, Err(DidResolverError::NotFound));
+    }
+
+    #[test]
+    fn test_resolve_identity_malformed() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "notadid");
+        let res = DidResolver::resolve_identity(&env, did);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+    }
+
+    #[test]
+    fn test_resolve_key_without_multibase_prefix() {
+        let (env, _admin) = setup();
+        // No 'z' prefix: payload is decoded as-is.
+        let did = String::from_slice(&env, "did:key:6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
+        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        assert_eq!(doc.id, did);
+        assert_eq!(doc.verification_methods.len(), 1);
+    }
+
+    #[test]
+    fn test_resolve_custom_document_fields() {
+        let (env, admin) = setup();
+        let method = Symbol::new(&env, "example");
+        let handler = Symbol::new(&env, "example_handler");
+        DidResolver::register_did_method(&env, admin, method, handler.clone()).unwrap();
+
+        let did = String::from_slice(&env, "did:example:12345");
+        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        assert_eq!(doc.controller, did);
+        assert_eq!(doc.verification_methods.len(), 0);
+        let service = doc.services.get(0).unwrap();
+        assert_eq!(service.service_type.to_string(), handler.to_string());
+        assert_eq!(
+            service.endpoint.to_string(),
+            String::from_slice(&env, "12345").to_string()
+        );
+    }
+
+    #[test]
+    fn test_register_method_non_admin_rejected() {
+        let (env, _admin) = setup();
+        let non_admin = Address::generate(&env);
+        let method = Symbol::new(&env, "example");
+        let handler = Symbol::new(&env, "example_handler");
+        let res = DidResolver::register_did_method(&env, non_admin, method.clone(), handler);
+        assert_eq!(res, Err(DidResolverError::UnsupportedDidMethod));
+        assert!(!DidResolver::is_method_registered(&env, method));
+    }
+
+    #[test]
+    fn test_is_method_registered_reflects_registration() {
+        let (env, admin) = setup();
+        let method = Symbol::new(&env, "example");
+        let handler = Symbol::new(&env, "example_handler");
+        assert!(!DidResolver::is_method_registered(&env, method.clone()));
+        DidResolver::register_did_method(&env, admin, method.clone(), handler).unwrap();
+        assert!(DidResolver::is_method_registered(&env, method));
+    }
+
+    #[test]
+    fn test_resolve_after_deactivation_returns_err() {
+        // Simulates resolution after a DID has been deactivated: the method
+        // registration backing the DID is removed, so resolution must fail
+        // rather than returning a stale document.
+        let (env, admin) = setup();
+        let method = Symbol::new(&env, "example");
+        let handler = Symbol::new(&env, "example_handler");
+        DidResolver::register_did_method(&env, admin, method.clone(), handler).unwrap();
+
+        let did = String::from_slice(&env, "did:example:12345");
+        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        assert_eq!(doc.id, did);
+
+        // Deactivate: drop the cached document and the method registration.
+        DidResolver::clear_cache(&env, did.clone());
+        env.storage()
+            .persistent()
+            .remove(&DidResolverKey::MethodRegistry(method.clone()));
+        assert!(!DidResolver::is_method_registered(&env, method));
+
+        let res = DidResolver::resolve_did(&env, did);
+        assert_eq!(res, Err(DidResolverError::UnsupportedDidMethod));
+    }
+
+    #[test]
+    fn test_resolve_identity_invalid_record() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let mut record = sample_record(&env, &did);
+        record.version = 0;
+        DidResolver::store_identity(&env, did.clone(), record).unwrap();
+        let res = DidResolver::resolve_identity(&env, did);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+    }
+
+    // --- Regression coverage for fuzz_create_did crash (#1196) ---
+
+    #[test]
+    fn test_fuzz_regression_oversized_method_symbol() {
+        let (env, _admin) = setup();
+        // A method segment longer than a Symbol can hold must not panic.
+        let long_method = "a".repeat(64);
+        let did = String::from_slice(&env, &format!("did:{}:12345", long_method));
+        let res = DidResolver::resolve_did(&env, did);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+    }
+
+    #[test]
+    fn test_fuzz_regression_empty_key_payload() {
+        let (env, _admin) = setup();
+        // "did:key:z" leaves an empty base58 payload after stripping 'z'.
+        let did = String::from_slice(&env, "did:key:z");
+        let res = DidResolver::resolve_did(&env, did);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+    }
+
+    #[test]
+    fn test_fuzz_regression_invalid_soroban_address() {
+        let (env, _admin) = setup();
+        // Non-address id for did:soroban must return an error, not panic.
+        let did = String::from_slice(&env, "did:soroban:not-an-address");
+        let res = DidResolver::resolve_did(&env, did);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_fuzz_regression_identity_empty_controller() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let mut record = sample_record(&env, &did);
+        record.controller = String::from_slice(&env, "");
+        DidResolver::store_identity(&env, did.clone(), record).unwrap();
+        let res = DidResolver::resolve_identity(&env, did);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+    }
+
+    #[test]
+    fn test_fuzz_regression_identity_timestamp_order() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let mut record = sample_record(&env, &did);
+        record.created_at = 500;
+        record.updated_at = 100;
+        DidResolver::store_identity(&env, did.clone(), record).unwrap();
+        let res = DidResolver::resolve_identity(&env, did);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+    }
+
+    #[test]
+    fn test_fuzz_regression_identity_empty_vm_and_service_fields() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+
+        let mut record = sample_record(&env, &did);
+        let mut vms: Vec<VerificationMethod> = Vec::new(&env);
+        vms.push_back(VerificationMethod {
+            id: String::from_slice(&env, ""),
+            method_type: String::from_slice(&env, "Ed25519VerificationKey2020"),
+            controller: did.clone(),
+            public_key: Bytes::new(&env),
+        });
+        record.verification_methods = vms;
+        DidResolver::store_identity(&env, did.clone(), record).unwrap();
+        let res = DidResolver::resolve_identity(&env, did.clone());
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+
+        let mut record2 = sample_record(&env, &did);
+        let mut services: Vec<Service> = Vec::new(&env);
+        services.push_back(Service {
+            id: String::from_slice(&env, "svc"),
+            service_type: String::from_slice(&env, "Messaging"),
+            endpoint: String::from_slice(&env, ""),
+        });
+        record2.services = services;
+        DidResolver::store_identity(&env, did.clone(), record2).unwrap();
+        let res2 = DidResolver::resolve_identity(&env, did);
+        assert_eq!(res2, Err(DidResolverError::MalformedDid));
+    }
+
+    #[test]
+    fn test_fuzz_regression_version_overflow() {
+        let (env, _admin) = setup();
+        let did = String::from_slice(&env, "did:web:example.com");
+        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        // Seed a latest version at u32::MAX so the next increment overflows.
+        let max_version = DidDocumentVersion {
+            version: u32::MAX,
+            updated_at: 0,
+            document: doc.clone(),
+        };
+        env.storage()
+            .persistent()
+            .set(&DidResolverKey::LatestVersion(did.clone()), &max_version);
+        let res = DidResolver::record_version(&env, did, doc);
+        assert_eq!(res, Err(DidResolverError::MalformedDid));
+    }
 }

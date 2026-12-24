@@ -1,6 +1,8 @@
 #![no_std]
 #![deny(clippy::all)]
 
+mod attestation;
+pub use attestation::AttestationInput;
 mod batch;
 pub use batch::{BatchFailureReason, BatchVerifyResult};
 
@@ -249,17 +251,17 @@ pub enum ContractError {
     /// invocation (which is mid cross-contract call) had not yet completed.
     ReentrantCall = 20,
     /// Issue #732: a prerequisite credential is not valid (revoked, expired, or missing).
-    PrerequisiteNotMet = 94,
+    PrerequisiteNotMet = 21,
     /// Issue #732: adding the requested prerequisite would create a cycle in
     /// the dependency graph.
-    CircularDependency = 95,
+    CircularDependency = 22,
     /// Issue #732: the number of prerequisites would exceed MAX_PREREQS.
-    TooManyPrerequisites = 96,
+    TooManyPrerequisites = 23,
     /// Issue #1199: a revocation bitmap entry was malformed or could not be
     /// decoded. Reported instead of panicking so fuzz targets observe `Err`.
     InvalidRevocationState = 97,
     /// Issue #732: dependency chain depth would exceed MAX_DEP_DEPTH.
-    DependencyDepthExceeded = 97,
+    DependencyDepthExceeded = 24,
     /// Issue #659: challenge not found or expired.
     ChallengeNotFound = 25,
     /// Issue #659: invalid or mismatched signature on challenge.
@@ -293,7 +295,7 @@ pub enum ContractError {
     UnsupportedZkProofType = 48,
     InvalidZkProof = 49,
     /// Issue #816: credential version was not found in the amendment history.
-    VersionNotFound = 98,
+    VersionNotFound = 50,
     /// Issue #856: the credential is temporarily suspended.
     CredentialSuspended = 51,
     /// Issue #856: the credential is not suspended, so it cannot be reactivated.
@@ -370,7 +372,7 @@ pub enum ContractError {
     /// Issue #1489: dispute was already resolved.
     DisputeAlreadyResolved = 92,
     /// The trusted claim schema registry has not been configured.
-    SchemaRegistryNotConfigured = 93,
+    SchemaRegistryNotConfigured = 108,
     InvalidTemplateRules = 98,
     TemplateInheritanceCycle = 99,
     TemplateNotListed = 100,
@@ -381,6 +383,8 @@ pub enum ContractError {
     TransferAlreadyPending = 105,
     TransferNotFound = 106,
     TransferNotPending = 107,
+    /// An escrow release condition was already satisfied at deposit time.
+    InvalidReleaseCondition = 109,
 }
 
 // ── Data types ────────────────────────────────────────────────────────────────
@@ -722,112 +726,6 @@ impl<'a> Drop for ReentrancyGuard<'a> {
 
 #[contract]
 pub struct CredentialManager;
-
-/// Credential type.
-#[contracttype]
-#[derive(Clone, PartialEq, Debug)]
-pub enum CredentialType {
-    Kyc,
-    Reputation,
-    Achievement,
-    Custom,
-}
-
-// ── Role / storage-key helpers (#1270) ───────────────────────────────────────
-impl CredentialManager {
-    pub(crate) fn subject_key(subject: &Address) -> (Symbol, Address) {
-        (SUBJECT, subject.clone())
-    }
-
-    pub(crate) fn admin_address(env: &Env) -> Result<Address, ContractError> {
-        env.storage()
-            .instance()
-            .get(&ADMIN)
-            .ok_or(ContractError::NotInitialized)
-    }
-
-    pub(crate) fn role_holds(env: &Env, account: &Address, role: Role) -> bool {
-        let members: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&(ROLE_MEMBERS, role))
-            .unwrap_or_else(|| Vec::new(env));
-        members.contains(account)
-    }
-
-    pub(crate) fn capability_holds(env: &Env, account: &Address, capability: Capability) -> bool {
-        // The Owner holds every capability.
-        if Self::role_holds(env, account, Role::Owner) {
-            return true;
-        }
-        [Role::Issuer, Role::User]
-            .iter()
-            .any(|r| r.capability() == capability && Self::role_holds(env, account, *r))
-    }
-
-    pub(crate) fn require_role(env: &Env, account: &Address, role: Role) -> Result<(), ContractError> {
-        account.require_auth();
-        if Self::role_holds(env, account, role) {
-            Ok(())
-        } else {
-            Err(ContractError::Unauthorized)
-        }
-    }
-
-    pub(crate) fn require_capability(
-        env: &Env,
-        account: &Address,
-        capability: Capability,
-    ) -> Result<(), ContractError> {
-        if Self::capability_holds(env, account, capability) {
-            Ok(())
-        } else {
-            Err(ContractError::Unauthorized)
-        }
-    }
-
-    pub(crate) fn assign_role_internal(env: &Env, account: &Address, role: Role, granted_by: &Address) {
-        let key = (ROLE_MEMBERS, role);
-        let mut members: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(env));
-        if !members.contains(account) {
-            members.push_back(account.clone());
-            env.storage().persistent().set(&key, &members);
-        }
-        let assignment = RoleAssignment {
-            account: account.clone(),
-            role,
-            granted_by: granted_by.clone(),
-            granted_at: env.ledger().timestamp(),
-        };
-        env.storage()
-            .persistent()
-            .set(&(ROLE_ASSIGN, account.clone()), &assignment);
-    }
-
-    pub(crate) fn remove_role_internal(env: &Env, account: &Address, role: Role) {
-        let key = (ROLE_MEMBERS, role);
-        let members: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(env));
-        if let Some(idx) = members.first_index_of(account) {
-            let mut members = members;
-            members.remove(idx);
-            env.storage().persistent().set(&key, &members);
-        }
-        let assign_key = (ROLE_ASSIGN, account.clone());
-        if let Some(a) = env.storage().persistent().get::<_, RoleAssignment>(&assign_key) {
-            if a.role == role {
-                env.storage().persistent().remove(&assign_key);
-            }
-        }
-    }
-}
 
 mod crl;
 mod encryption;

@@ -209,6 +209,7 @@ pub enum DidEvent {
 /// These carry the DID identifier, its owner and the metadata hash so that
 /// indexers and subscribers can reconstruct the DID document state.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum DidIdentityEvent {
     /// A new DID was created and its initial metadata hash stored.
     Created(u32, String, Address, BytesN<32>, u64),
@@ -218,6 +219,7 @@ pub enum DidIdentityEvent {
 
 /// Attestation events emitted by the identity contract.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum AttestationEvent {
     /// A trusted issuer issued an attestation for a DID.
     Issued(u32, BytesN<32>, String, Address, String, u64, u64),
@@ -248,6 +250,7 @@ pub enum EscrowEvent {
 
 /// Oracle-related events emitted by oracle integration contracts.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum OracleEvent {
     /// An off-chain data request was submitted to an oracle.
     Requested(u32, BytesN<32>, Address, BytesN<32>, Address, u64),
@@ -259,6 +262,7 @@ pub enum OracleEvent {
 
 /// Credential template events emitted by template registry contracts.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum TemplateEvent {
     /// A new credential template was registered.
     Registered(u32, BytesN<32>, Address, BytesN<32>, u64),
@@ -270,6 +274,7 @@ pub enum TemplateEvent {
 
 /// Threshold signature events emitted by multi-signature contracts.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum ThresholdEvent {
     /// The signer set or weights were updated.
     SignerSetUpdated(u32, BytesN<32>, u32, u64),
@@ -279,6 +284,7 @@ pub enum ThresholdEvent {
 
 /// DID resolver events emitted by the decentralized identifier resolver.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum DidResolverEvent {
     /// A new DID method was registered with the resolver.
     MethodRegistered(u32, String, Address, u64),
@@ -288,6 +294,7 @@ pub enum DidResolverEvent {
 
 /// DID resolver events emitted by the DID resolver contract.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum DidResolutionEvent {
     /// A DID was resolved to a document hash.
     Resolved(u32, String, u32, BytesN<32>, u64),
@@ -299,6 +306,7 @@ pub enum DidResolutionEvent {
 
 /// Credential revocation events emitted by the revocation list contract.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum RevocationEvent {
     /// A batch of credentials was revoked.
     RevokedBatch(u32, Address, u32, u32, u64),
@@ -310,6 +318,7 @@ pub enum RevocationEvent {
 
 /// Staking events emitted by the reputation staking contract.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum StakingEvent {
     /// A holder deposited stake.
     Deposited(u32, Address, i128, u64),
@@ -325,6 +334,7 @@ pub enum StakingEvent {
 
 /// Verifiable presentation events emitted by the presentation contract.
 #[derive(Clone, Debug)]
+#[contracttype]
 pub enum PresentationEvent {
     /// A verifiable presentation was created.
     Created(u32, BytesN<32>, Address, u32, u64),

@@ -279,6 +279,15 @@ impl CredentialManager {
 
 impl CredentialManager {
     /// Copy a rule string into a fixed buffer (no_std has no `to_string`).
+    /// The newest version of `template_id`, if it exists. Templates live
+    /// under `(TMPLV, id, version)` with `(TMPLL, id)` naming the latest.
+    fn latest_template(env: &Env, template_id: u32) -> Option<CredentialTemplate> {
+        let version: u32 = env.storage().persistent().get(&(TMPLL, template_id))?;
+        env.storage()
+            .persistent()
+            .get(&(TMPLV, template_id, version))
+    }
+
     fn rule_buf(rule: &String) -> Result<([u8; 128], usize), ContractError> {
         let n = rule.len() as usize;
         if n > 128 {

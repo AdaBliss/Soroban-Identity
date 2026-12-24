@@ -18,6 +18,7 @@ const REV_REASON: Symbol = symbol_short!("REVRSN");
 const REV_COUNT: Symbol = symbol_short!("REVCNT");
 const TOTAL_REV: Symbol = symbol_short!("TOTREV");
 const REASON_CNT: Symbol = symbol_short!("RSNCNT");
+const REV_PAGE: Symbol = symbol_short!("REVPG");
 const TTL_MAX: u32 = 6_312_000;
 /// Extend a persistent entry's TTL only once it has dropped below this many
 /// ledgers (#866). With the threshold equal to the target, every access
@@ -972,6 +973,125 @@ impl RevocationRegistry {
     ) -> (Symbol, BytesN<32>) {
         (REV_REASON, credential_id.clone())
     }
+
+    // ── Bitmap pages and merkle tree ──────────────────────────────────────────
+
+    fn page_key(issuer: &Address, page_index: u32) -> (Symbol, Address, u32) {
+        (REV_PAGE, issuer.clone(), page_index)
+    }
+
+    /// Number of pages needed to hold `word_count` bitmap words.
+    fn page_count(word_count: u32) -> u32 {
+        word_count.div_ceil(WORDS_PER_PAGE)
+    }
+
+    /// A page with every bit cleared.
+    fn empty_page(env: &Env, page_index: u32) -> BitmapPage {
+        let mut words: Vec<u64> = Vec::new(env);
+        for _ in 0..WORDS_PER_PAGE {
+            words.push_back(0u64);
+        }
+        BitmapPage { page_index, words }
+    }
+
+    /// Reads a page, treating a page that was never written as all zeroes.
+    fn read_page(env: &Env, issuer: &Address, page_index: u32) -> BitmapPage {
+        env.storage()
+            .persistent()
+            .get(&Self::page_key(issuer, page_index))
+            .unwrap_or_else(|| Self::empty_page(env, page_index))
+    }
+
+    /// Writes a page and refreshes its TTL together with the issuer's bitmap
+    /// entry, which pages cannot outlive.
+    fn write_page(env: &Env, issuer: &Address, page: &BitmapPage) {
+        let key = Self::page_key(issuer, page.page_index);
+        env.storage().persistent().set(&key, page);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_MAX);
+        env.storage()
+            .persistent()
+            .extend_ttl(&Self::bitmap_key(issuer), TTL_BUMP_THRESHOLD, TTL_MAX);
+    }
+
+    fn contains_u32(values: &Vec<u32>, needle: u32) -> bool {
+        values.iter().any(|v| v == needle)
+    }
+
+    /// Records `count` new revocations: the live count, the lifetime total and
+    /// the per-reason counter (reason codes above `MAX_REASON_CODE` are only
+    /// counted in the totals).
+    fn bump_revocation_counters(env: &Env, reason_code: u32, count: u32) {
+        let live: u32 = env.storage().instance().get(&REV_COUNT).unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&REV_COUNT, &live.saturating_add(count));
+
+        let total: u32 = env.storage().instance().get(&TOTAL_REV).unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&TOTAL_REV, &total.saturating_add(count));
+
+        if reason_code <= MAX_REASON_CODE {
+            let mut counts: Vec<u32> = env
+                .storage()
+                .instance()
+                .get(&REASON_CNT)
+                .unwrap_or_else(|| Vec::new(env));
+            while counts.len() <= reason_code {
+                counts.push_back(0);
+            }
+            let current = counts.get(reason_code).unwrap_or(0);
+            counts.set(reason_code, current.saturating_add(count));
+            env.storage().instance().set(&REASON_CNT, &counts);
+        }
+    }
+
+    /// Merkle leaf for a page: SHA-256 over its words in big-endian order.
+    fn hash_page(env: &Env, page: &BitmapPage) -> BytesN<32> {
+        let mut data = Bytes::new(env);
+        for word in page.words.iter() {
+            data.extend_from_array(&word.to_be_bytes());
+        }
+        env.crypto().sha256(&data).into()
+    }
+
+    /// Merkle internal node: SHA-256 over `left || right`.
+    fn hash_pair(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
+        let mut data = Bytes::new(env);
+        data.extend_from_array(&left.to_array());
+        data.extend_from_array(&right.to_array());
+        env.crypto().sha256(&data).into()
+    }
+
+    /// Folds a level of leaf hashes into a single root. An odd node is
+    /// promoted unchanged, matching `generate_revocation_proof`. An empty
+    /// level has the all-zero root.
+    fn merkle_root(env: &Env, leaves: Vec<BytesN<32>>) -> BytesN<32> {
+        let mut level = leaves;
+        if level.is_empty() {
+            return BytesN::from_array(env, &[0u8; 32]);
+        }
+        while level.len() > 1 {
+            let mut next: Vec<BytesN<32>> = Vec::new(env);
+            let mut i = 0;
+            while i < level.len() {
+                if i + 1 < level.len() {
+                    next.push_back(Self::hash_pair(
+                        env,
+                        &level.get(i).unwrap(),
+                        &level.get(i + 1).unwrap(),
+                    ));
+                } else {
+                    next.push_back(level.get(i).unwrap());
+                }
+                i += 2;
+            }
+            level = next;
+        }
+        level.get(0).unwrap()
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1135,5 +1255,125 @@ mod tests {
             &None,
         );
         assert_eq!(ttl(), full);
+    }
+
+    #[test]
+    fn test_proof_verifies_across_pages() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        // 512 slots = 8 words = 2 pages.
+        client.init_bitmap(&issuer, &512);
+        client.revoke_credential(
+            &issuer,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &5,
+            &REASON_KEY_COMPROMISE,
+            &None,
+        );
+        client.revoke_credential(
+            &issuer,
+            &BytesN::from_array(&env, &[2u8; 32]),
+            &300,
+            &REASON_SUPERSEDED,
+            &None,
+        );
+
+        let root = client.compute_bitmap_root(&issuer);
+        for (index, revoked) in [(5u32, true), (6, false), (300, true), (301, false)] {
+            let proof = client.generate_revocation_proof(&issuer, &index);
+            assert_eq!(proof.revoked, revoked);
+            assert_eq!(proof.root, root);
+            assert_eq!(proof.siblings.len(), 1);
+            assert!(client.verify_revocation_proof(&proof));
+        }
+    }
+
+    #[test]
+    fn test_tampered_proof_is_rejected() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.init_bitmap(&issuer, &512);
+        client.revoke_credential(
+            &issuer,
+            &BytesN::from_array(&env, &[1u8; 32]),
+            &5,
+            &REASON_KEY_COMPROMISE,
+            &None,
+        );
+
+        let mut forged = client.generate_revocation_proof(&issuer, &5);
+        forged.word = 0;
+        assert!(!client.verify_revocation_proof(&forged));
+
+        let mut wrong_root = client.generate_revocation_proof(&issuer, &5);
+        wrong_root.root = BytesN::from_array(&env, &[9u8; 32]);
+        assert!(!client.verify_revocation_proof(&wrong_root));
+    }
+
+    #[test]
+    fn test_root_commits_to_every_page() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.init_bitmap(&issuer, &512);
+        let before = client.compute_bitmap_root(&issuer);
+        // Index 300 lives on the second page.
+        client.revoke_credential(
+            &issuer,
+            &BytesN::from_array(&env, &[3u8; 32]),
+            &300,
+            &REASON_KEY_COMPROMISE,
+            &None,
+        );
+        assert_ne!(before, client.compute_bitmap_root(&issuer));
+    }
+
+    #[test]
+    fn test_counters_track_reasons_and_reversals() {
+        let (env, admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.init_bitmap(&issuer, &128);
+
+        let a = BytesN::from_array(&env, &[1u8; 32]);
+        client.revoke_credential(&issuer, &a, &0, &REASON_KEY_COMPROMISE, &None);
+        let mut ids: Vec<BytesN<32>> = Vec::new(&env);
+        let mut indices: Vec<u32> = Vec::new(&env);
+        for i in 1..4u32 {
+            ids.push_back(BytesN::from_array(&env, &[(i + 10) as u8; 32]));
+            indices.push_back(i);
+        }
+        client.revoke_credentials_batch(&issuer, &ids, &indices, &REASON_SUPERSEDED);
+
+        assert_eq!(client.get_revocation_count(), 4);
+        assert_eq!(client.get_reason_count(&REASON_KEY_COMPROMISE), 1);
+        assert_eq!(client.get_reason_count(&REASON_SUPERSEDED), 3);
+        assert_eq!(client.get_reason_count(&REASON_TEMPORARY_HOLD), 0);
+        // Codes above the tracked range read as zero rather than failing.
+        assert_eq!(client.get_reason_count(&99), 0);
+
+        client.reverse_revocation(&admin, &a);
+        assert_eq!(client.get_revocation_count(), 3);
+
+        let stats = client.get_revocation_stats(&issuer);
+        assert_eq!(stats.revoked_count, 3);
+        assert_eq!(stats.total_revocations, 4);
+        assert_eq!(stats.reversed_count, 1);
+        assert_eq!(stats.capacity, 128);
+        assert_eq!(stats.page_count, 1);
+        assert_eq!(stats.root, client.compute_bitmap_root(&issuer));
+    }
+
+    #[test]
+    fn test_unrevoke_batch_clears_bits() {
+        let (env, admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.init_bitmap(&issuer, &128);
+        let id = BytesN::from_array(&env, &[7u8; 32]);
+        client.revoke_credential(&issuer, &id, &2, &REASON_KEY_COMPROMISE, &None);
+        assert!(client.is_revoked(&issuer, &2));
+
+        let mut ids: Vec<BytesN<32>> = Vec::new(&env);
+        ids.push_back(id);
+        client.unrevoke_credentials_batch(&admin, &ids);
+        assert!(!client.is_revoked(&issuer, &2));
     }
 }
