@@ -458,7 +458,7 @@ fn validate_claim_batch(
     if inputs.len() > MAX_ATTESTATION_BATCH {
         return Err(6);
     }
-    if !crate::CredentialManager::get_issuers_internal(env).contains(issuer) {
+    if !crate::CredentialManager::is_issuer_internal(env, issuer) {
         return Err(1);
     }
     let now = env

@@ -44,6 +44,15 @@ const EVENT_VERSION: u32 = 1;
 
 const ADMIN: Symbol = symbol_short!("ADMIN");
 const ISSUER: Symbol = symbol_short!("ISSUER");
+/// Per-issuer membership flag (`(ISSFLAG, Address) -> true`, persistent).
+/// Lets issuer checks run in O(1) instead of scanning the `ISSUER` list.
+const ISSUER_FLAG: Symbol = symbol_short!("ISSFLAG");
+/// Set once every issuer in the `ISSUER` list has a membership flag. Fresh
+/// deployments set it at initialization; older ones set it by finishing
+/// `migrate_issuer_index`.
+const ISSUER_INDEXED: Symbol = symbol_short!("ISSIDX");
+/// Progress cursor of an in-flight `migrate_issuer_index`.
+const ISSUER_MIGRATION_CURSOR: Symbol = symbol_short!("ISSCUR");
 const CRED: Symbol = symbol_short!("CRED");
 const SUBJECT: Symbol = symbol_short!("sub");
 const CRED_CNT: Symbol = symbol_short!("CREDCNT");
@@ -70,6 +79,8 @@ const EXECUTING: Symbol = symbol_short!("EXEC");
 const MAX_ISSUER_CREDS: u32 = 10_000;
 const TTL_MAX: u32 = 6_312_000;
 const TTL_MIN: u32 = 17_280;
+/// Issuer membership flags are re-extended once less than half of `TTL_MAX` remains.
+const ISSUER_FLAG_TTL_THRESHOLD: u32 = TTL_MAX / 2;
 const PAGE_CAP: u32 = 100;
 const TYPE_REGISTRY: Symbol = symbol_short!("TYPEREG");
 const TYPE_NAMES: Symbol = symbol_short!("TYPENMS");
@@ -750,6 +761,8 @@ impl CredentialManager {
         env.storage()
             .instance()
             .set(&IDENTITY_REGISTRY, &identity_registry_id);
+        // A fresh deployment indexes every issuer as it is added.
+        env.storage().instance().set(&ISSUER_INDEXED, &true);
         env.events()
             .publish((ADMIN, symbol_short!("init")), (EVENT_VERSION, admin));
         Ok(())
@@ -992,13 +1005,7 @@ impl CredentialManager {
             return Err(ContractError::MultiSigRequired);
         }
         Self::require_capability(&env, &Self::admin_address(&env)?, Capability::Admin)?;
-        let mut issuers = Self::get_issuers_internal(&env);
-        if !issuers.contains(&issuer) {
-            if issuers.len() >= Self::effective_max_issuers(&env) {
-                return Err(ContractError::MaxIssuersReached);
-            }
-            issuers.push_back(issuer.clone());
-            env.storage().instance().set(&ISSUER, &issuers);
+        if Self::add_issuer_internal(&env, &issuer)? {
             // #1270: an issuer is also granted the Issuer role.
             Self::assign_role_internal(&env, &issuer, Role::Issuer, &Self::admin_address(&env)?);
             env.events()
@@ -1038,14 +1045,7 @@ impl CredentialManager {
     pub fn remove_issuer(env: Env, issuer: Address) -> Result<(), ContractError> {
         Self::require_admin(&env)?;
         Self::require_capability(&env, &Self::admin_address(&env)?, Capability::Admin)?;
-        let issuers = Self::get_issuers_internal(&env);
-        let mut updated = Vec::new(&env);
-        for i in issuers.iter() {
-            if i != issuer {
-                updated.push_back(i);
-            }
-        }
-        env.storage().instance().set(&ISSUER, &updated);
+        Self::remove_issuer_internal(&env, &issuer);
         // #1270: removing an issuer also revokes its Issuer role.
         Self::remove_role_internal(&env, &issuer, Role::Issuer);
         Ok(())
@@ -2595,7 +2595,7 @@ impl CredentialManager {
         schema_id: BytesN<32>,
     ) -> bool {
         issuer.require_auth();
-        if !Self::get_issuers_internal(&env).contains(&issuer) {
+        if !Self::is_issuer_internal(&env, &issuer) {
             return false;
         }
         if Self::require_registered_claim_schema(&env, &schema_id).is_err() {
@@ -2932,6 +2932,64 @@ impl CredentialManager {
 
     pub fn get_issuers(env: Env) -> Vec<Address> {
         Self::get_issuers_internal(&env)
+    }
+
+    /// Whether `account` is a registered issuer. This is the entry point other
+    /// contracts (for example the DID registry) call to validate an issuer
+    /// before accepting its attestations (#1357). The lookup is O(1) in the
+    /// number of issuers (#1362).
+    pub fn is_issuer(env: Env, account: Address) -> bool {
+        Self::is_issuer_internal(&env, &account)
+    }
+
+    /// Whether every registered issuer has a membership flag, i.e. issuer
+    /// checks no longer fall back to scanning the issuer list.
+    pub fn is_issuer_index_complete(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&ISSUER_INDEXED)
+            .unwrap_or(false)
+    }
+
+    /// Builds the per-issuer membership flags for a deployment that predates
+    /// them, `limit` issuers per call so each call stays within the
+    /// instruction budget. Owner-only. Returns the number of issuers still to
+    /// index, and `0` once the index is complete. Safe to call repeatedly.
+    pub fn migrate_issuer_index(
+        env: Env,
+        caller: Address,
+        limit: u32,
+    ) -> Result<u32, ContractError> {
+        Self::require_role(&env, &caller, Role::Owner)?;
+        if limit == 0 || limit > PAGE_CAP {
+            return Err(ContractError::InvalidInput);
+        }
+        if Self::is_issuer_index_complete(env.clone()) {
+            return Ok(0);
+        }
+        let issuers = Self::get_issuers_internal(&env);
+        let total = issuers.len();
+        let start: u32 = env
+            .storage()
+            .instance()
+            .get(&ISSUER_MIGRATION_CURSOR)
+            .unwrap_or(0);
+        let end = core::cmp::min(total, start.saturating_add(limit));
+        for i in start..end {
+            Self::set_issuer_flag(&env, &issuers.get(i).unwrap());
+        }
+        if end >= total {
+            env.storage().instance().set(&ISSUER_INDEXED, &true);
+            env.storage().instance().remove(&ISSUER_MIGRATION_CURSOR);
+            env.events().publish(
+                (ISSUER, symbol_short!("indexed")),
+                (EVENT_VERSION, total),
+            );
+            Ok(0)
+        } else {
+            env.storage().instance().set(&ISSUER_MIGRATION_CURSOR, &end);
+            Ok(total - end)
+        }
     }
 
     pub fn list_issuers(env: Env, cursor: Option<u64>, limit: u32) -> IssuersPage {
@@ -3961,7 +4019,7 @@ impl CredentialManager {
         }
         match role {
             Role::Owner => Self::admin_address(env).map(|a| &a == account).unwrap_or(false),
-            Role::Issuer => Self::get_issuers_internal(env).contains(account),
+            Role::Issuer => Self::is_issuer_internal(env, account),
             Role::User => false,
         }
     }
@@ -4085,7 +4143,7 @@ impl CredentialManager {
     }
 
     fn require_issuer(env: &Env, issuer: &Address) -> Result<(), ContractError> {
-        if !Self::get_issuers_internal(env).contains(issuer) {
+        if !Self::is_issuer_internal(env, issuer) {
             return Err(ContractError::UnauthorizedIssuer);
         }
         Ok(())
@@ -4156,13 +4214,7 @@ impl CredentialManager {
         match action.action_type {
             AdminActionType::AddIssuer => {
                 // Execute add_issuer without requiring additional auth
-                let mut issuers = Self::get_issuers_internal(env);
-                if !issuers.contains(&action.target) {
-                    if issuers.len() >= Self::effective_max_issuers(env) {
-                        return Err(ContractError::MaxIssuersReached);
-                    }
-                    issuers.push_back(action.target.clone());
-                    env.storage().instance().set(&ISSUER, &issuers);
+                if Self::add_issuer_internal(env, &action.target)? {
                     env.events().publish(
                         (ISSUER, symbol_short!("added")),
                         (EVENT_VERSION, action.target.clone()),
@@ -4172,15 +4224,10 @@ impl CredentialManager {
             }
             AdminActionType::RemoveIssuer => {
                 // Execute remove_issuer without requiring additional auth
-                let issuers = Self::get_issuers_internal(env);
-                let mut updated = Vec::new(env);
-                for issuer in issuers.iter() {
-                    if issuer != action.target {
-                        updated.push_back(issuer);
-                    }
-                }
-                if updated.len() < issuers.len() {
-                    env.storage().instance().set(&ISSUER, &updated);
+                if Self::remove_issuer_internal(env, &action.target) {
+                    // Keep the Issuer role in step with the registry, as
+                    // `remove_issuer` does.
+                    Self::remove_role_internal(env, &action.target, Role::Issuer);
                     env.events().publish(
                         (ISSUER, symbol_short!("removed")),
                         (EVENT_VERSION, action.target.clone()),
@@ -4227,6 +4274,85 @@ impl CredentialManager {
                 Ok(())
             }
         }
+    }
+
+    fn issuer_flag_key(issuer: &Address) -> (Symbol, Address) {
+        (ISSUER_FLAG, issuer.clone())
+    }
+
+    fn set_issuer_flag(env: &Env, issuer: &Address) {
+        let key = Self::issuer_flag_key(issuer);
+        env.storage().persistent().set(&key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, ISSUER_FLAG_TTL_THRESHOLD, TTL_MAX);
+    }
+
+    /// Whether `account` is a registered issuer.
+    ///
+    /// Uses the per-issuer flag, so the cost does not grow with the number of
+    /// issuers (#1362). Until `migrate_issuer_index` has finished on a
+    /// deployment that predates the flags, an account without a flag is still
+    /// looked up in the issuer list.
+    fn is_issuer_internal(env: &Env, account: &Address) -> bool {
+        let key = Self::issuer_flag_key(account);
+        if env.storage().persistent().has(&key) {
+            // Keep the flag alive for as long as the issuer is in use.
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, ISSUER_FLAG_TTL_THRESHOLD, TTL_MAX);
+            return true;
+        }
+        let indexed: bool = env
+            .storage()
+            .instance()
+            .get(&ISSUER_INDEXED)
+            .unwrap_or(false);
+        !indexed && Self::get_issuers_internal(env).contains(account)
+    }
+
+    /// Registers `issuer`. Returns `false` when it was already registered.
+    fn add_issuer_internal(env: &Env, issuer: &Address) -> Result<bool, ContractError> {
+        if Self::is_issuer_internal(env, issuer) {
+            return Ok(false);
+        }
+        let mut issuers = Self::get_issuers_internal(env);
+        if issuers.len() >= Self::effective_max_issuers(env) {
+            return Err(ContractError::MaxIssuersReached);
+        }
+        issuers.push_back(issuer.clone());
+        env.storage().instance().set(&ISSUER, &issuers);
+        Self::set_issuer_flag(env, issuer);
+        Ok(true)
+    }
+
+    /// Unregisters `issuer`. Returns `false` when it was not registered.
+    fn remove_issuer_internal(env: &Env, issuer: &Address) -> bool {
+        let mut issuers = Self::get_issuers_internal(env);
+        let position = issuers.first_index_of(issuer);
+        let flag_key = Self::issuer_flag_key(issuer);
+        let was_flagged = env.storage().persistent().has(&flag_key);
+        if let Some(index) = position {
+            issuers.remove(index);
+            env.storage().instance().set(&ISSUER, &issuers);
+            // Removing an entry below an in-flight migration cursor shifts the
+            // remaining entries down; move the cursor with them so none is skipped.
+            if let Some(cursor) = env
+                .storage()
+                .instance()
+                .get::<_, u32>(&ISSUER_MIGRATION_CURSOR)
+            {
+                if index < cursor {
+                    env.storage()
+                        .instance()
+                        .set(&ISSUER_MIGRATION_CURSOR, &(cursor - 1));
+                }
+            }
+        }
+        if was_flagged {
+            env.storage().persistent().remove(&flag_key);
+        }
+        position.is_some() || was_flagged
     }
 
     fn get_issuers_internal(env: &Env) -> Vec<Address> {
@@ -6669,6 +6795,210 @@ mod tests {
 
         assert_eq!(
             client.try_revoke_delegation(&subject, &delegate),
+            Err(Ok(ContractError::InvalidInput))
+        );
+    }
+
+    // ── #1362: O(1) issuer lookup ────────────────────────────────────────────
+
+    /// Simulates a deployment that predates the per-issuer flags: the list is
+    /// intact but no flag or "indexed" marker exists.
+    fn make_legacy_issuer_state(env: &Env, client: &CredentialManagerClient, issuers: &[Address]) {
+        env.as_contract(&client.address, || {
+            env.storage().instance().remove(&ISSUER_INDEXED);
+            env.storage().instance().remove(&ISSUER_MIGRATION_CURSOR);
+            for issuer in issuers {
+                env.storage()
+                    .persistent()
+                    .remove(&CredentialManager::issuer_flag_key(issuer));
+            }
+        });
+    }
+
+    fn has_issuer_flag(env: &Env, client: &CredentialManagerClient, issuer: &Address) -> bool {
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .has(&CredentialManager::issuer_flag_key(issuer))
+        })
+    }
+
+    #[test]
+    fn test_is_issuer_tracks_add_and_remove() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        let other = Address::generate(&env);
+
+        assert!(!client.is_issuer(&issuer));
+        client.add_issuer(&issuer);
+        assert!(client.is_issuer(&issuer));
+        assert!(!client.is_issuer(&other));
+        assert!(client.is_issuer_index_complete());
+
+        client.remove_issuer(&issuer);
+        assert!(!client.is_issuer(&issuer));
+        assert!(!has_issuer_flag(&env, &client, &issuer));
+        assert_eq!(client.get_issuers().len(), 0);
+    }
+
+    #[test]
+    fn test_add_issuer_twice_does_not_duplicate() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+        client.add_issuer(&issuer);
+        assert_eq!(client.get_issuers().len(), 1);
+    }
+
+    #[test]
+    fn test_issuer_cap_still_enforced() {
+        let (env, _admin, client) = setup();
+        let cap = client.get_max_issuers();
+        for _ in 0..cap {
+            client.add_issuer(&Address::generate(&env));
+        }
+        assert_eq!(
+            client.try_add_issuer(&Address::generate(&env)),
+            Err(Ok(ContractError::MaxIssuersReached))
+        );
+        assert_eq!(client.get_issuers().len(), cap);
+    }
+
+    /// #1362: with a full issuer list, checking any issuer costs the same.
+    /// Scanning the list instead would make the last issuer far more
+    /// expensive than the first.
+    #[test]
+    fn test_issuer_lookup_cost_does_not_grow_with_issuer_count() {
+        let (env, _admin, client) = setup();
+        let first = Address::generate(&env);
+        client.add_issuer(&first);
+        let mut last = first.clone();
+        for _ in 1..client.get_max_issuers() {
+            last = Address::generate(&env);
+            client.add_issuer(&last);
+        }
+        assert_eq!(client.get_issuers().len(), client.get_max_issuers());
+
+        let cost = |who: &Address| {
+            env.cost_estimate().budget().reset_default();
+            assert!(client.is_issuer(who));
+            env.cost_estimate().budget().cpu_instruction_cost()
+        };
+        let first_cost = cost(&first);
+        let last_cost = cost(&last);
+        assert!(
+            last_cost <= first_cost + first_cost / 20,
+            "lookup cost grew with list position: first={first_cost} last={last_cost}"
+        );
+    }
+
+    #[test]
+    fn test_all_max_issuers_can_issue_credentials() {
+        let (env, _admin, client) = setup();
+        let mut issuers = std::vec::Vec::new();
+        for _ in 0..client.get_max_issuers() {
+            let issuer = Address::generate(&env);
+            client.add_issuer(&issuer);
+            issuers.push(issuer);
+        }
+        // The first and the last issuer, the worst case for a list scan.
+        for issuer in [issuers.first().unwrap(), issuers.last().unwrap()] {
+            let subject = Address::generate(&env);
+            issue_kyc(&env, &client, issuer, &subject);
+        }
+    }
+
+    #[test]
+    fn test_unmigrated_deployment_falls_back_to_issuer_list() {
+        let (env, _admin, client) = setup();
+        let issuer = Address::generate(&env);
+        client.add_issuer(&issuer);
+        make_legacy_issuer_state(&env, &client, &[issuer.clone()]);
+
+        assert!(!client.is_issuer_index_complete());
+        assert!(client.is_issuer(&issuer));
+        assert!(!client.is_issuer(&Address::generate(&env)));
+        // Removal works on a deployment that has not been migrated yet.
+        client.remove_issuer(&issuer);
+        assert!(!client.is_issuer(&issuer));
+    }
+
+    #[test]
+    fn test_migrate_issuer_index_in_batches() {
+        let (env, admin, client) = setup();
+        let mut issuers = std::vec::Vec::new();
+        for _ in 0..5 {
+            let issuer = Address::generate(&env);
+            client.add_issuer(&issuer);
+            issuers.push(issuer);
+        }
+        make_legacy_issuer_state(&env, &client, &issuers);
+        assert!(issuers.iter().all(|i| !has_issuer_flag(&env, &client, i)));
+
+        assert_eq!(client.migrate_issuer_index(&admin, &2), 3);
+        assert!(!client.is_issuer_index_complete());
+        assert_eq!(client.migrate_issuer_index(&admin, &2), 1);
+        assert_eq!(client.migrate_issuer_index(&admin, &2), 0);
+
+        assert!(client.is_issuer_index_complete());
+        assert!(issuers.iter().all(|i| has_issuer_flag(&env, &client, i)));
+        assert!(issuers.iter().all(|i| client.is_issuer(i)));
+        assert!(!client.is_issuer(&Address::generate(&env)));
+        // Running it again is a no-op.
+        assert_eq!(client.migrate_issuer_index(&admin, &2), 0);
+    }
+
+    #[test]
+    fn test_migration_survives_removal_below_the_cursor() {
+        let (env, admin, client) = setup();
+        let mut issuers = std::vec::Vec::new();
+        for _ in 0..5 {
+            let issuer = Address::generate(&env);
+            client.add_issuer(&issuer);
+            issuers.push(issuer);
+        }
+        make_legacy_issuer_state(&env, &client, &issuers);
+
+        assert_eq!(client.migrate_issuer_index(&admin, &3), 2);
+        // Removing an already-indexed issuer shifts the rest of the list down.
+        client.remove_issuer(&issuers[0]);
+        assert_eq!(client.migrate_issuer_index(&admin, &5), 0);
+
+        assert!(!client.is_issuer(&issuers[0]));
+        for issuer in &issuers[1..] {
+            assert!(client.is_issuer(issuer));
+            assert!(has_issuer_flag(&env, &client, issuer));
+        }
+    }
+
+    #[test]
+    fn test_issuer_added_during_migration_is_kept() {
+        let (env, admin, client) = setup();
+        let existing = Address::generate(&env);
+        client.add_issuer(&existing);
+        make_legacy_issuer_state(&env, &client, &[existing.clone()]);
+
+        let late = Address::generate(&env);
+        client.add_issuer(&late);
+        assert_eq!(client.migrate_issuer_index(&admin, &10), 0);
+        assert!(client.is_issuer(&existing));
+        assert!(client.is_issuer(&late));
+    }
+
+    #[test]
+    fn test_migrate_issuer_index_is_owner_only_and_validates_limit() {
+        let (env, admin, client) = setup();
+        let stranger = Address::generate(&env);
+        assert_eq!(
+            client.try_migrate_issuer_index(&stranger, &10),
+            Err(Ok(ContractError::Unauthorized))
+        );
+        assert_eq!(
+            client.try_migrate_issuer_index(&admin, &0),
+            Err(Ok(ContractError::InvalidInput))
+        );
+        assert_eq!(
+            client.try_migrate_issuer_index(&admin, &(PAGE_CAP + 1)),
             Err(Ok(ContractError::InvalidInput))
         );
     }

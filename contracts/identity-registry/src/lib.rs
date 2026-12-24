@@ -2,7 +2,7 @@
 #![deny(clippy::all)]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short,
+    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short,
     Address, Bytes, BytesN, Env, Map, String, Symbol, Vec,
 };
 use soroban_sdk::xdr::ToXdr;
@@ -110,6 +110,14 @@ pub enum ContractError {
     OwnershipTransferToSelf = 50,
     /// `transfer_ownership` target already controls a DID.
     OwnershipTransferTargetExists = 51,
+    /// An attestation was submitted but no issuer registry has been configured.
+    IssuerRegistryNotSet = 52,
+    /// The attesting account is not registered as an issuer in the issuer registry.
+    UntrustedIssuer = 53,
+    /// The cross-contract call to the issuer registry failed or returned a malformed result.
+    IssuerRegistryCallFailed = 54,
+    /// The issuer already attested this claim for the subject.
+    AttestationAlreadyExists = 55,
 }
 
 /// Version returned by `ping` for deployment health checks.
@@ -122,6 +130,10 @@ const EVENT_VERSION: u32 = 1;
 // ── Storage keys ──────────────────────────────────────────────────────────────
 
 const IDENTITY: Symbol = symbol_short!("IDENTITY");
+/// Address of the issuer registry contract consulted before accepting attestations (#1357).
+const ISSUER_REGISTRY: Symbol = symbol_short!("ISSREG");
+/// Storage key prefix for accepted attestations: `(ATTEST, subject, claim_hash, issuer)`.
+const ATTEST: Symbol = symbol_short!("ATTEST");
 const ADMIN: Symbol = symbol_short!("ADMIN");
 const PENDING_ADMIN: Symbol = symbol_short!("PADMIN");
 const DID_COUNT: Symbol = symbol_short!("DIDCNT");
@@ -266,6 +278,26 @@ pub struct DidRecord {
     /// CIDv1 of the off-chain metadata (name, bio, avatar). `None` until
     /// [`IdentityRegistry::update_identity_metadata`] is first called (#1566).
     pub cid: Option<String>,
+}
+
+/// The part of the issuer registry (the credential-manager contract) that the
+/// DID registry depends on.
+#[contractclient(name = "IssuerRegistryClient")]
+pub trait IssuerRegistryInterface {
+    /// Whether `account` is a registered issuer.
+    fn is_issuer(env: Env, account: Address) -> bool;
+}
+
+/// An attestation about a DID, accepted after the issuer was validated
+/// against the issuer registry.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct DidAttestation {
+    pub issuer: Address,
+    pub subject: Address,
+    /// Hash of the attested claim; the claim itself stays off-chain.
+    pub claim_hash: BytesN<32>,
+    pub attested_at: u64,
 }
 
 #[contracttype]
@@ -1040,6 +1072,100 @@ impl IdentityRegistry {
             return Err(ContractError::DidDeactivated);
         }
         Ok(())
+    }
+
+    // ── Issuer verification via the issuer registry (#1357) ──────────────────
+
+    /// Sets the issuer registry contract (the credential-manager) that is
+    /// consulted to validate issuers before attestations are accepted. Admin-only.
+    pub fn set_issuer_registry(
+        env: Env,
+        admin: Address,
+        registry: Address,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().set(&ISSUER_REGISTRY, &registry);
+        env.events().publish(
+            (IDENTITY, symbol_short!("issreg")),
+            (EVENT_VERSION, admin, registry),
+        );
+        Ok(())
+    }
+
+    /// Returns the configured issuer registry contract, if any.
+    pub fn get_issuer_registry(env: Env) -> Option<Address> {
+        env.storage().instance().get(&ISSUER_REGISTRY)
+    }
+
+    /// Asks the issuer registry whether `issuer` is registered.
+    ///
+    /// Fails closed: with no registry configured, or if the call to the
+    /// registry fails, an error is returned rather than `false`, so callers
+    /// cannot mistake an outage for a verdict.
+    pub fn is_trusted_issuer(env: Env, issuer: Address) -> Result<bool, ContractError> {
+        let registry: Address = env
+            .storage()
+            .instance()
+            .get(&ISSUER_REGISTRY)
+            .ok_or(ContractError::IssuerRegistryNotSet)?;
+        match IssuerRegistryClient::new(&env, &registry).try_is_issuer(&issuer) {
+            Ok(Ok(is_issuer)) => Ok(is_issuer),
+            _ => Err(ContractError::IssuerRegistryCallFailed),
+        }
+    }
+
+    /// Records an attestation by `issuer` about `subject`'s `claim_hash`.
+    ///
+    /// The issuer must sign, both DIDs must be active (not deactivated or
+    /// frozen), and the issuer registry must confirm that `issuer` is
+    /// registered before anything is stored.
+    pub fn attest_did(
+        env: Env,
+        issuer: Address,
+        subject: Address,
+        claim_hash: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        issuer.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::require_active_did(env.clone(), issuer.clone())?;
+        Self::require_active_did(env.clone(), subject.clone())?;
+        if !Self::is_trusted_issuer(env.clone(), issuer.clone())? {
+            return Err(ContractError::UntrustedIssuer);
+        }
+
+        let key = (ATTEST, subject.clone(), claim_hash.clone(), issuer.clone());
+        if env.storage().persistent().has(&key) {
+            return Err(ContractError::AttestationAlreadyExists);
+        }
+        let now = env.ledger().timestamp();
+        let attestation = DidAttestation {
+            issuer: issuer.clone(),
+            subject: subject.clone(),
+            claim_hash: claim_hash.clone(),
+            attested_at: now,
+        };
+        env.storage().persistent().set(&key, &attestation);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_BUMP_THRESHOLD, TTL_LEDGERS);
+        env.events().publish(
+            (IDENTITY, symbol_short!("attested")),
+            (EVENT_VERSION, issuer, subject, claim_hash, now),
+        );
+        Ok(())
+    }
+
+    /// Returns the attestation `issuer` made about `subject`'s `claim_hash`.
+    pub fn get_did_attestation(
+        env: Env,
+        subject: Address,
+        claim_hash: BytesN<32>,
+        issuer: Address,
+    ) -> Option<DidAttestation> {
+        env.storage()
+            .persistent()
+            .get(&(ATTEST, subject, claim_hash, issuer))
     }
 
     /// Returns the ordered history of prior revisions of a DID document,
@@ -3784,5 +3910,265 @@ mod tests {
         env.ledger().with_mut(|li| li.sequence_number += 518_400);
         client.resolve_did(&controller);
         assert_eq!(ttl(), full);
+    }
+}
+
+/// #1357: attestations are accepted only from issuers the issuer registry (the
+/// credential-manager contract) vouches for. These tests run both contracts.
+#[cfg(test)]
+mod issuer_verification_tests {
+    extern crate std;
+
+    use super::*;
+    use credential_manager::{CredentialManager, CredentialManagerClient};
+    use soroban_sdk::testutils::{Address as _, Events as _};
+
+    struct World {
+        env: Env,
+        admin: Address,
+        registry: IdentityRegistryClient<'static>,
+        issuers: CredentialManagerClient<'static>,
+    }
+
+    fn world() -> World {
+        let env = Env::default();
+        env.mock_all_auths();
+        let registry_id = env.register_contract(None, IdentityRegistry);
+        let registry = IdentityRegistryClient::new(&env, &registry_id);
+        let admin = Address::generate(&env);
+        registry.initialize(&admin);
+
+        let issuers_id = env.register_contract(None, CredentialManager);
+        let issuers = CredentialManagerClient::new(&env, &issuers_id);
+        // The credential-manager validates DIDs against this very registry.
+        issuers.initialize(&admin, &registry_id);
+        registry.set_issuer_registry(&admin, &issuers_id);
+        World { env, admin, registry, issuers }
+    }
+
+    fn did_for(w: &World) -> Address {
+        let account = Address::generate(&w.env);
+        w.registry.create_did(&account, &Map::new(&w.env));
+        account
+    }
+
+    fn claim(env: &Env, n: u8) -> BytesN<32> {
+        BytesN::from_array(env, &[n; 32])
+    }
+
+    #[test]
+    fn test_registered_issuer_can_attest() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        w.issuers.add_issuer(&issuer);
+
+        w.registry.attest_did(&issuer, &subject, &claim(&w.env, 1));
+
+        assert!(w
+            .env
+            .events()
+            .all()
+            .events()
+            .iter()
+            .any(|ev| std::format!("{:?}", ev).contains("attested")));
+        let stored = w
+            .registry
+            .get_did_attestation(&subject, &claim(&w.env, 1), &issuer)
+            .unwrap();
+        assert_eq!(stored.issuer, issuer);
+        assert_eq!(stored.subject, subject);
+        assert_eq!(stored.claim_hash, claim(&w.env, 1));
+    }
+
+    #[test]
+    fn test_unregistered_issuer_is_rejected_and_nothing_is_stored() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+
+        assert_eq!(
+            w.registry.try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            Err(Ok(ContractError::UntrustedIssuer))
+        );
+        assert!(w
+            .registry
+            .get_did_attestation(&subject, &claim(&w.env, 1), &issuer)
+            .is_none());
+    }
+
+    #[test]
+    fn test_removed_issuer_can_no_longer_attest_but_old_attestations_stay() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        w.issuers.add_issuer(&issuer);
+        w.registry.attest_did(&issuer, &subject, &claim(&w.env, 1));
+
+        w.issuers.remove_issuer(&issuer);
+        assert_eq!(
+            w.registry.try_attest_did(&issuer, &subject, &claim(&w.env, 2)),
+            Err(Ok(ContractError::UntrustedIssuer))
+        );
+        assert!(w
+            .registry
+            .get_did_attestation(&subject, &claim(&w.env, 1), &issuer)
+            .is_some());
+    }
+
+    #[test]
+    fn test_is_trusted_issuer_reflects_registry() {
+        let w = world();
+        let issuer = did_for(&w);
+        assert!(!w.registry.is_trusted_issuer(&issuer));
+        w.issuers.add_issuer(&issuer);
+        assert!(w.registry.is_trusted_issuer(&issuer));
+    }
+
+    #[test]
+    fn test_attest_fails_closed_without_a_registry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let registry = IdentityRegistryClient::new(&env, &env.register_contract(None, IdentityRegistry));
+        registry.initialize(&Address::generate(&env));
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        registry.create_did(&issuer, &Map::new(&env));
+        registry.create_did(&subject, &Map::new(&env));
+
+        assert!(registry.get_issuer_registry().is_none());
+        assert_eq!(
+            registry.try_attest_did(&issuer, &subject, &claim(&env, 1)),
+            Err(Ok(ContractError::IssuerRegistryNotSet))
+        );
+        assert_eq!(
+            registry.try_is_trusted_issuer(&issuer),
+            Err(Ok(ContractError::IssuerRegistryNotSet))
+        );
+    }
+
+    #[test]
+    fn test_attest_fails_closed_when_the_registry_call_fails() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        // A contract that has no `is_issuer` entry point.
+        let not_a_registry = w.env.register_contract(None, IdentityRegistry);
+        w.registry.set_issuer_registry(&w.admin, &not_a_registry);
+
+        assert_eq!(
+            w.registry.try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            Err(Ok(ContractError::IssuerRegistryCallFailed))
+        );
+        // An address that is not a contract at all behaves the same way.
+        w.registry.set_issuer_registry(&w.admin, &Address::generate(&w.env));
+        assert_eq!(
+            w.registry.try_is_trusted_issuer(&issuer),
+            Err(Ok(ContractError::IssuerRegistryCallFailed))
+        );
+    }
+
+    #[test]
+    fn test_only_admin_configures_the_issuer_registry() {
+        let w = world();
+        let stranger = Address::generate(&w.env);
+        assert_eq!(
+            w.registry.try_set_issuer_registry(&stranger, &Address::generate(&w.env)),
+            Err(Ok(ContractError::Unauthorized))
+        );
+        assert_eq!(w.registry.get_issuer_registry(), Some(w.issuers.address.clone()));
+    }
+
+    #[test]
+    fn test_attest_requires_active_dids_for_issuer_and_subject() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        w.issuers.add_issuer(&issuer);
+
+        let no_did = Address::generate(&w.env);
+        assert_eq!(
+            w.registry.try_attest_did(&issuer, &no_did, &claim(&w.env, 1)),
+            Err(Ok(ContractError::DidNotFound))
+        );
+
+        w.registry.deactivate_did(&subject);
+        assert_eq!(
+            w.registry.try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            Err(Ok(ContractError::DidDeactivated))
+        );
+
+        let live_subject = did_for(&w);
+        w.registry.deactivate_did(&issuer);
+        assert_eq!(
+            w.registry.try_attest_did(&issuer, &live_subject, &claim(&w.env, 1)),
+            Err(Ok(ContractError::DidDeactivated))
+        );
+    }
+
+    #[test]
+    fn test_duplicate_attestation_is_rejected() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        w.issuers.add_issuer(&issuer);
+        w.registry.attest_did(&issuer, &subject, &claim(&w.env, 1));
+        assert_eq!(
+            w.registry.try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            Err(Ok(ContractError::AttestationAlreadyExists))
+        );
+        // A different claim, or a different issuer, is fine.
+        w.registry.attest_did(&issuer, &subject, &claim(&w.env, 2));
+        let second_issuer = did_for(&w);
+        w.issuers.add_issuer(&second_issuer);
+        w.registry.attest_did(&second_issuer, &subject, &claim(&w.env, 1));
+    }
+
+    #[test]
+    fn test_attest_requires_the_issuers_signature() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        w.issuers.add_issuer(&issuer);
+
+        w.env.set_auths(&[]);
+        assert!(w
+            .registry
+            .try_attest_did(&issuer, &subject, &claim(&w.env, 1))
+            .is_err());
+        w.env.mock_all_auths();
+        assert!(w
+            .registry
+            .get_did_attestation(&subject, &claim(&w.env, 1), &issuer)
+            .is_none());
+    }
+
+    #[test]
+    fn test_attest_is_blocked_while_paused() {
+        let w = world();
+        let issuer = did_for(&w);
+        let subject = did_for(&w);
+        w.issuers.add_issuer(&issuer);
+        w.registry.pause(&w.admin);
+        assert_eq!(
+            w.registry.try_attest_did(&issuer, &subject, &claim(&w.env, 1)),
+            Err(Ok(ContractError::ContractPaused))
+        );
+    }
+
+    /// #1362 + #1357 together: with the issuer list full, the last registered
+    /// issuer is validated and can attest.
+    #[test]
+    fn test_last_of_max_issuers_can_attest() {
+        let w = world();
+        let subject = did_for(&w);
+        let mut last = did_for(&w);
+        w.issuers.add_issuer(&last);
+        for _ in 1..w.issuers.get_max_issuers() {
+            last = did_for(&w);
+            w.issuers.add_issuer(&last);
+        }
+        assert_eq!(w.issuers.get_issuers().len(), w.issuers.get_max_issuers());
+        w.registry.attest_did(&last, &subject, &claim(&w.env, 9));
     }
 }

@@ -15,6 +15,8 @@ shared-errors = { path = "../shared-errors" }
 
 [dev-dependencies]
 soroban-sdk = { version = "30.0.0", features = ["testutils"] }
+# Real issuer registry for the cross-contract tests (#1357).
+credential-manager = { path = "../credential-manager" }
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support", "html_reports"] }
 
 [[bench]]
