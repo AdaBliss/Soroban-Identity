@@ -51,11 +51,18 @@ satisfied, a dispute is resolved, or the escrow is refunded.
 | `add_issuer(issuer)` | Register a trusted issuer (admin) |
 | `remove_issuer(issuer)` | Remove an issuer (admin) |
 | `set_max_issuers(admin, new_max)` | Raise or lower the issuer cap, up to `ABSOLUTE_MAX_ISSUERS` (admin) |
+| `is_issuer(account)` | O(1) check whether an account is a registered issuer |
+| `migrate_issuer_index(caller, limit)` | Owner-only: index issuers registered before the O(1) index existed, `limit` entries per call (1 to 100) |
+| `is_issuer_index_complete()` | True once every issuer is indexed |
 | `issue_credential(issuer, subject, type, claims, claims_hash, sig, expires)` | Issue a credential |
 | `revoke_credential(issuer, id)` | Revoke a credential |
 | `verify_credential(id)` | Check validity |
 | `verify_claims_hash(id, hash)` | Verify off-chain claims hash matches stored hash |
 | `get_credential(id)` | Fetch full credential |
+
+### identity-registry: issuer verification
+
+`attest_did(issuer, subject, claim_hash)` records an attestation about a DID only after the identity-registry calls `is_issuer` on the issuer registry (the credential-manager) configured with `set_issuer_registry(admin, registry)`. If no registry is configured, or the cross-contract call fails, the call is rejected (fails closed). Related: `get_issuer_registry`, `is_trusted_issuer(issuer)`, `get_did_attestation(subject, claim_hash, issuer)`.
 
 ### credential-escrow
 
