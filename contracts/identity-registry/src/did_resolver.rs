@@ -7,6 +7,58 @@ use alloc::string::ToString;
 
 use soroban_sdk::{contracttype, Address, Bytes, Env, Map, String, Symbol, Vec};
 
+/// Returns true when `s` is a well-formed Stellar account (`G...`) or contract
+/// (`C...`) strkey: 56 base32 characters carrying a version byte, a 32-byte
+/// payload and a CRC16-XModem checksum.
+///
+/// `Address::from_string` panics on malformed input, so callers must validate
+/// untrusted strings with this before constructing an `Address`.
+pub(crate) fn is_valid_strkey(s: &str) -> bool {
+    let chars = s.as_bytes();
+    if chars.len() != 56 {
+        return false;
+    }
+    let version = match chars[0] {
+        b'G' => 6u8 << 3,
+        b'C' => 2u8 << 3,
+        _ => return false,
+    };
+    let mut decoded = [0u8; 35];
+    let mut count = 0usize;
+    let mut bits: u32 = 0;
+    let mut nbits: u32 = 0;
+    for &c in chars {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'2'..=b'7' => c - b'2' + 26,
+            _ => return false,
+        };
+        bits = (bits << 5) | value as u32;
+        nbits += 5;
+        if nbits >= 8 {
+            nbits -= 8;
+            decoded[count] = ((bits >> nbits) & 0xff) as u8;
+            count += 1;
+            bits &= (1 << nbits) - 1;
+        }
+    }
+    if count != 35 || decoded[0] != version {
+        return false;
+    }
+    let mut crc: u16 = 0;
+    for &byte in &decoded[..33] {
+        crc ^= (byte as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    decoded[33] == (crc & 0xff) as u8 && decoded[34] == (crc >> 8) as u8
+}
+
 /// Convert a symbol to a contract string without pulling in the host allocator.
 pub(crate) fn symbol_to_string(env: &Env, symbol: &Symbol) -> String {
     let owned = symbol.to_string();
@@ -299,10 +351,10 @@ impl DidResolver {
     ) -> Result<DidDocument, DidResolverError> {
         // The id is expected to be a Stellar address string.
         let address_str = id.to_string();
-        if address_str.is_empty() {
+        if !is_valid_strkey(&address_str) {
             return Err(DidResolverError::MalformedDid);
         }
-        // `Address::from_string` panics on malformed input; validate first.
+        // `Address::from_string` panics on malformed input, hence the check above.
         let address = Address::from_string(&String::from_slice(env, &address_str));
 
         let mut vms: Vec<VerificationMethod> = Vec::new(env);
@@ -649,112 +701,164 @@ pub fn resolve_with_method(
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use soroban_sdk::testutils::Address as _;
     use soroban_sdk::Env;
 
+    std::thread_local! {
+        static CONTRACT: core::cell::RefCell<Option<Address>> = const { core::cell::RefCell::new(None) };
+    }
+
+    /// Registers a contract so the resolver's storage calls run inside a
+    /// contract frame, as SDK 30 requires. Tests wrap their body in
+    /// [`with_contract`].
     fn setup() -> (Env, Address) {
         let env = Env::default();
         env.mock_all_auths();
+        let contract = env.register_contract(None, crate::IdentityRegistry);
+        CONTRACT.with(|c| *c.borrow_mut() = Some(contract));
         let admin = Address::generate(&env);
-        DidResolver::initialize(&env, admin.clone());
+        with_contract(&env, || DidResolver::initialize(&env, admin.clone()));
         (env, admin)
+    }
+
+    fn with_contract<R>(env: &Env, f: impl FnOnce() -> R) -> R {
+        let contract = CONTRACT.with(|c| c.borrow().clone().expect("setup() not called"));
+        env.as_contract(&contract, f)
     }
 
     #[test]
     fn test_resolve_soroban() {
         let (env, _admin) = setup();
-        let addr = Address::generate(&env);
-        let did = String::from_slice(&env, &format!("did:soroban:{}", addr.to_string()));
-        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert_eq!(doc.id, did);
-        assert_eq!(doc.verification_methods.len(), 1);
+        with_contract(&env, || {
+            let addr = Address::generate(&env);
+            let did = String::from_slice(&env, &format!("did:soroban:{}", addr.to_string()));
+            let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert_eq!(doc.id, did);
+            assert_eq!(doc.verification_methods.len(), 1);
+        });
     }
 
     #[test]
     fn test_resolve_web() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert_eq!(doc.id, did);
-        assert_eq!(doc.services.len(), 1);
-        let endpoint = doc.services.get(0).unwrap().endpoint.to_string();
-        assert!(endpoint.contains("example.com"));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert_eq!(doc.id, did);
+            assert_eq!(doc.services.len(), 1);
+            let endpoint = doc.services.get(0).unwrap().endpoint.to_string();
+            assert!(endpoint.contains("example.com"));
+        });
     }
 
     #[test]
     fn test_resolve_key() {
         let (env, _admin) = setup();
-        // "z6Mk..." style; use a valid base58 payload.
-        let did = String::from_slice(&env, "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
-        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert_eq!(doc.id, did);
-        assert_eq!(doc.verification_methods.len(), 1);
-        assert!(doc.verification_methods.get(0).unwrap().public_key.len() > 0);
+        with_contract(&env, || {
+            // "z6Mk..." style; use a valid base58 payload.
+            let did = String::from_slice(&env, "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
+            let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert_eq!(doc.id, did);
+            assert_eq!(doc.verification_methods.len(), 1);
+            assert!(doc.verification_methods.get(0).unwrap().public_key.len() > 0);
+        });
     }
 
     #[test]
     fn test_resolve_custom_registered() {
         let (env, admin) = setup();
-        let method = Symbol::new(&env, "example");
-        let handler = Symbol::new(&env, "example_handler");
-        DidResolver::register_did_method(&env, admin, method, handler).unwrap();
+        with_contract(&env, || {
+            let method = Symbol::new(&env, "example");
+            let handler = Symbol::new(&env, "example_handler");
+            DidResolver::register_did_method(&env, admin, method, handler).unwrap();
 
-        let did = String::from_slice(&env, "did:example:12345");
-        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert_eq!(doc.id, did);
+            let did = String::from_slice(&env, "did:example:12345");
+            let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert_eq!(doc.id, did);
+        });
     }
 
     #[test]
     fn test_unsupported_method() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:unknown:12345");
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::UnsupportedDidMethod));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:unknown:12345");
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::UnsupportedDidMethod));
+        });
     }
 
     #[test]
     fn test_unknown_did_does_not_panic() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:unknown:12345");
-        // Must return an Err rather than panicking.
-        let res = DidResolver::resolve_did(&env, did);
-        assert!(res.is_err());
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:unknown:12345");
+            // Must return an Err rather than panicking.
+            let res = DidResolver::resolve_did(&env, did);
+            assert!(res.is_err());
+        });
     }
 
     #[test]
     fn test_uninitialized_admin_returns_err() {
         let env = Env::default();
         env.mock_all_auths();
+        let contract = env.register_contract(None, crate::IdentityRegistry);
         let caller = Address::generate(&env);
         let method = Symbol::new(&env, "example");
         let handler = Symbol::new(&env, "example_handler");
-        let res = DidResolver::register_did_method(&env, caller, method, handler);
+        let res = env.as_contract(&contract, || {
+            DidResolver::register_did_method(&env, caller, method, handler)
+        });
         assert_eq!(res, Err(DidResolverError::NotFound));
+    }
+
+    #[test]
+    fn test_is_valid_strkey() {
+        let env = Env::default();
+        let addr: alloc::string::String = Address::generate(&env).to_string().to_string();
+        assert!(is_valid_strkey(&addr));
+        // Wrong length, wrong alphabet, wrong prefix and a corrupted checksum.
+        assert!(!is_valid_strkey(""));
+        assert!(!is_valid_strkey("not-an-address"));
+        assert!(!is_valid_strkey(&addr[..55]));
+        assert!(!is_valid_strkey(&format!("X{}", &addr[1..])));
+        let mut corrupted = addr.clone().into_bytes();
+        let last = corrupted.len() - 1;
+        corrupted[last] = if corrupted[last] == b'A' { b'B' } else { b'A' };
+        assert!(!is_valid_strkey(&alloc::string::String::from_utf8(corrupted).unwrap()));
     }
 
     #[test]
     fn test_malformed_no_prefix() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "notadid");
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "notadid");
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
     fn test_malformed_missing_id() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:");
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:");
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
     fn test_malformed_missing_method() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did::12345");
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did::12345");
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
@@ -762,23 +866,30 @@ mod tests {
         let (env, admin) = setup();
         let method = Symbol::new(&env, "example");
         let handler = Symbol::new(&env, "example_handler");
-        DidResolver::register_did_method(&env, admin.clone(), method.clone(), handler.clone())
-            .unwrap();
-        let res = DidResolver::register_did_method(&env, admin, method, handler);
-        assert_eq!(res, Err(DidResolverError::DidMethodAlreadyRegistered));
+        // Each call needs its own contract frame: auth can only be consumed once per frame.
+        with_contract(&env, || {
+            DidResolver::register_did_method(&env, admin.clone(), method.clone(), handler.clone())
+                .unwrap();
+        });
+        with_contract(&env, || {
+            let res = DidResolver::register_did_method(&env, admin, method, handler);
+            assert_eq!(res, Err(DidResolverError::DidMethodAlreadyRegistered));
+        });
     }
 
     #[test]
     fn test_cache() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        // Second call should hit cache.
-        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert_eq!(doc.id, did);
-        DidResolver::clear_cache(&env, did.clone());
-        let doc2 = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert_eq!(doc2.id, did);
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            // Second call should hit cache.
+            let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert_eq!(doc.id, did);
+            DidResolver::clear_cache(&env, did.clone());
+            let doc2 = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert_eq!(doc2.id, did);
+        });
     }
 
     // --- Additional negative / edge cases for resolve_did ---
@@ -786,220 +897,260 @@ mod tests {
     #[test]
     fn test_malformed_empty_did() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "");
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "");
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
     fn test_malformed_too_short() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:");
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:");
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
     fn test_malformed_wrong_prefix() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "dix:web:example.com");
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "dix:web:example.com");
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
     fn test_malformed_no_second_colon() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web");
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web");
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
     fn test_malformed_empty_method_and_id() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did::");
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did::");
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
     fn test_unsupported_custom_method_not_registered() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:custom:abc");
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::UnsupportedDidMethod));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:custom:abc");
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::UnsupportedDidMethod));
+        });
     }
 
     #[test]
     fn test_unsupported_method_does_not_cache() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:unknown:12345");
-        let _ = DidResolver::resolve_did(&env, did.clone());
-        // A failed resolution must not populate the cache.
-        let cache_key = DidResolverKey::ResolutionCache(did.clone());
-        assert!(!env.storage().persistent().has(&cache_key));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:unknown:12345");
+            let _ = DidResolver::resolve_did(&env, did.clone());
+            // A failed resolution must not populate the cache.
+            let cache_key = DidResolverKey::ResolutionCache(did.clone());
+            assert!(!env.storage().persistent().has(&cache_key));
+        });
     }
 
     #[test]
     fn test_malformed_does_not_cache() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "notadid");
-        let _ = DidResolver::resolve_did(&env, did.clone());
-        let cache_key = DidResolverKey::ResolutionCache(did.clone());
-        assert!(!env.storage().persistent().has(&cache_key));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "notadid");
+            let _ = DidResolver::resolve_did(&env, did.clone());
+            let cache_key = DidResolverKey::ResolutionCache(did.clone());
+            assert!(!env.storage().persistent().has(&cache_key));
+        });
     }
 
     #[test]
     fn test_cache_populated_after_resolve() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let cache_key = DidResolverKey::ResolutionCache(did.clone());
-        assert!(!env.storage().persistent().has(&cache_key));
-        let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert!(env.storage().persistent().has(&cache_key));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let cache_key = DidResolverKey::ResolutionCache(did.clone());
+            assert!(!env.storage().persistent().has(&cache_key));
+            let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert!(env.storage().persistent().has(&cache_key));
+        });
     }
 
     #[test]
     fn test_cache_returns_same_document() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let first = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        let second = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert_eq!(first, second);
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let first = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            let second = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert_eq!(first, second);
+        });
     }
 
     #[test]
     fn test_clear_cache_removes_entry() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        let cache_key = DidResolverKey::ResolutionCache(did.clone());
-        assert!(env.storage().persistent().has(&cache_key));
-        DidResolver::clear_cache(&env, did.clone());
-        assert!(!env.storage().persistent().has(&cache_key));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            let cache_key = DidResolverKey::ResolutionCache(did.clone());
+            assert!(env.storage().persistent().has(&cache_key));
+            DidResolver::clear_cache(&env, did.clone());
+            assert!(!env.storage().persistent().has(&cache_key));
+        });
     }
 
     #[test]
     fn test_clear_cache_unknown_did_is_noop() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:never-resolved.com");
-        // Clearing a non-existent cache entry must not panic.
-        DidResolver::clear_cache(&env, did.clone());
-        let cache_key = DidResolverKey::ResolutionCache(did.clone());
-        assert!(!env.storage().persistent().has(&cache_key));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:never-resolved.com");
+            // Clearing a non-existent cache entry must not panic.
+            DidResolver::clear_cache(&env, did.clone());
+            let cache_key = DidResolverKey::ResolutionCache(did.clone());
+            assert!(!env.storage().persistent().has(&cache_key));
+        });
     }
 
     #[test]
     fn test_resolve_after_clear_repopulates_cache() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        DidResolver::clear_cache(&env, did.clone());
-        let cache_key = DidResolverKey::ResolutionCache(did.clone());
-        assert!(!env.storage().persistent().has(&cache_key));
-        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert_eq!(doc.id, did);
-        assert!(env.storage().persistent().has(&cache_key));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            DidResolver::clear_cache(&env, did.clone());
+            let cache_key = DidResolverKey::ResolutionCache(did.clone());
+            assert!(!env.storage().persistent().has(&cache_key));
+            let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert_eq!(doc.id, did);
+            assert!(env.storage().persistent().has(&cache_key));
+        });
     }
 
     #[test]
     fn test_resolve_soroban_document_fields() {
         let (env, _admin) = setup();
-        let addr = Address::generate(&env);
-        let did = String::from_slice(&env, &format!("did:soroban:{}", addr.to_string()));
-        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert_eq!(doc.id, did);
-        assert_eq!(doc.controller, addr.to_string());
-        assert_eq!(doc.services.len(), 0);
-        let vm = doc.verification_methods.get(0).unwrap();
-        assert_eq!(vm.controller, did);
-        assert_eq!(
-            vm.method_type.to_string(),
-            String::from_slice(&env, "Ed25519VerificationKey2020").to_string()
-        );
+        with_contract(&env, || {
+            let addr = Address::generate(&env);
+            let did = String::from_slice(&env, &format!("did:soroban:{}", addr.to_string()));
+            let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert_eq!(doc.id, did);
+            assert_eq!(doc.controller, addr.to_string());
+            assert_eq!(doc.services.len(), 0);
+            let vm = doc.verification_methods.get(0).unwrap();
+            assert_eq!(vm.controller, did);
+            assert_eq!(
+                vm.method_type.to_string(),
+                String::from_slice(&env, "Ed25519VerificationKey2020").to_string()
+            );
+        });
     }
 
     #[test]
     fn test_resolve_web_document_fields() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert_eq!(doc.controller, did);
-        assert_eq!(doc.verification_methods.len(), 0);
-        let service = doc.services.get(0).unwrap();
-        assert_eq!(
-            service.endpoint.to_string(),
-            String::from_slice(&env, "https://example.com/.well-known/did.json").to_string()
-        );
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert_eq!(doc.controller, did);
+            assert_eq!(doc.verification_methods.len(), 0);
+            let service = doc.services.get(0).unwrap();
+            assert_eq!(
+                service.endpoint.to_string(),
+                String::from_slice(&env, "https://example.com/.well-known/did.json").to_string()
+            );
+        });
     }
 
     #[test]
     fn test_resolve_key_invalid_base58() {
         let (env, _admin) = setup();
-        // '0' and 'O' are not in the base58 alphabet.
-        let did = String::from_slice(&env, "did:key:z0OIl");
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            // '0' and 'O' are not in the base58 alphabet.
+            let did = String::from_slice(&env, "did:key:z0OIl");
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
     fn test_deactivated_did_cannot_resolve() {
         let (env, admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        // Prime the cache.
-        let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert!(!DidResolver::is_deactivated(&env, did.clone()));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            // Prime the cache.
+            let _ = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert!(!DidResolver::is_deactivated(&env, did.clone()));
 
-        DidResolver::deactivate_did(&env, admin, did.clone()).unwrap();
-        assert!(DidResolver::is_deactivated(&env, did.clone()));
+            DidResolver::deactivate_did(&env, admin, did.clone()).unwrap();
+            assert!(DidResolver::is_deactivated(&env, did.clone()));
 
-        // Cache must be invalidated and resolution must fail.
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::DidDeactivated));
+            // Cache must be invalidated and resolution must fail.
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::DidDeactivated));
+        });
     }
 
     #[test]
     fn test_deactivate_requires_admin() {
         let (env, _admin) = setup();
-        let caller = Address::generate(&env);
-        let did = String::from_slice(&env, "did:web:example.com");
-        let res = DidResolver::deactivate_did(&env, caller, did.clone());
-        assert!(res.is_err());
-        assert!(!DidResolver::is_deactivated(&env, did));
+        with_contract(&env, || {
+            let caller = Address::generate(&env);
+            let did = String::from_slice(&env, "did:web:example.com");
+            let res = DidResolver::deactivate_did(&env, caller, did.clone());
+            assert!(res.is_err());
+            assert!(!DidResolver::is_deactivated(&env, did));
+        });
     }
 
     #[test]
     fn test_record_and_get_history() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
 
-        let v1 = DidResolver::record_version(&env, did.clone(), doc.clone()).unwrap();
-        assert_eq!(v1.version, 1);
-        let v2 = DidResolver::record_version(&env, did.clone(), doc.clone()).unwrap();
-        assert_eq!(v2.version, 2);
+            let v1 = DidResolver::record_version(&env, did.clone(), doc.clone()).unwrap();
+            assert_eq!(v1.version, 1);
+            let v2 = DidResolver::record_version(&env, did.clone(), doc.clone()).unwrap();
+            assert_eq!(v2.version, 2);
 
-        let latest = DidResolver::latest_version(&env, did.clone()).unwrap();
-        assert_eq!(latest.version, 2);
+            let latest = DidResolver::latest_version(&env, did.clone()).unwrap();
+            assert_eq!(latest.version, 2);
 
-        let history = DidResolver::get_history(&env, did.clone()).unwrap();
-        assert_eq!(history.len(), 2);
-        assert_eq!(history.get(0).unwrap().version, 1);
-        assert_eq!(history.get(1).unwrap().version, 2);
+            let history = DidResolver::get_history(&env, did.clone()).unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history.get(0).unwrap().version, 1);
+            assert_eq!(history.get(1).unwrap().version, 2);
 
-        let fetched = DidResolver::get_version(&env, did.clone(), 1).unwrap();
-        assert_eq!(fetched.document.id, did);
+            let fetched = DidResolver::get_version(&env, did.clone(), 1).unwrap();
+            assert_eq!(fetched.document.id, did);
+        });
     }
 
     #[test]
     fn test_history_not_found() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let res = DidResolver::get_history(&env, did.clone());
-        assert_eq!(res, Err(DidResolverError::NotFound));
-        let res2 = DidResolver::get_version(&env, did, 1);
-        assert_eq!(res2, Err(DidResolverError::NotFound));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let res = DidResolver::get_history(&env, did.clone());
+            assert_eq!(res, Err(DidResolverError::NotFound));
+            let res2 = DidResolver::get_version(&env, did, 1);
+            assert_eq!(res2, Err(DidResolverError::NotFound));
+        });
     }
 
     fn sample_record(env: &Env, did: &String) -> IdentityRecord {
@@ -1031,81 +1182,95 @@ mod tests {
     #[test]
     fn test_resolve_identity_ok() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let record = sample_record(&env, &did);
-        DidResolver::store_identity(&env, did.clone(), record).unwrap();
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let record = sample_record(&env, &did);
+            DidResolver::store_identity(&env, did.clone(), record).unwrap();
 
-        let doc = DidResolver::resolve_identity(&env, did.clone()).unwrap();
-        assert_eq!(doc.id, did);
-        assert_eq!(doc.controller, did);
-        assert_eq!(doc.verification_methods.len(), 1);
-        assert_eq!(doc.services.len(), 1);
+            let doc = DidResolver::resolve_identity(&env, did.clone()).unwrap();
+            assert_eq!(doc.id, did);
+            assert_eq!(doc.controller, did);
+            assert_eq!(doc.verification_methods.len(), 1);
+            assert_eq!(doc.services.len(), 1);
+        });
     }
 
     #[test]
     fn test_resolve_identity_unknown() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:unknown.com");
-        let res = DidResolver::resolve_identity(&env, did);
-        assert_eq!(res, Err(DidResolverError::NotFound));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:unknown.com");
+            let res = DidResolver::resolve_identity(&env, did);
+            assert_eq!(res, Err(DidResolverError::NotFound));
+        });
     }
 
     #[test]
     fn test_resolve_identity_malformed() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "notadid");
-        let res = DidResolver::resolve_identity(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "notadid");
+            let res = DidResolver::resolve_identity(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
     fn test_resolve_key_without_multibase_prefix() {
         let (env, _admin) = setup();
-        // No 'z' prefix: payload is decoded as-is.
-        let did = String::from_slice(&env, "did:key:6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
-        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert_eq!(doc.id, did);
-        assert_eq!(doc.verification_methods.len(), 1);
+        with_contract(&env, || {
+            // No 'z' prefix: payload is decoded as-is.
+            let did = String::from_slice(&env, "did:key:6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
+            let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert_eq!(doc.id, did);
+            assert_eq!(doc.verification_methods.len(), 1);
+        });
     }
 
     #[test]
     fn test_resolve_custom_document_fields() {
         let (env, admin) = setup();
-        let method = Symbol::new(&env, "example");
-        let handler = Symbol::new(&env, "example_handler");
-        DidResolver::register_did_method(&env, admin, method, handler.clone()).unwrap();
+        with_contract(&env, || {
+            let method = Symbol::new(&env, "example");
+            let handler = Symbol::new(&env, "example_handler");
+            DidResolver::register_did_method(&env, admin, method, handler.clone()).unwrap();
 
-        let did = String::from_slice(&env, "did:example:12345");
-        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert_eq!(doc.controller, did);
-        assert_eq!(doc.verification_methods.len(), 0);
-        let service = doc.services.get(0).unwrap();
-        assert_eq!(service.service_type.to_string(), handler.to_string());
-        assert_eq!(
-            service.endpoint.to_string(),
-            String::from_slice(&env, "12345").to_string()
-        );
+            let did = String::from_slice(&env, "did:example:12345");
+            let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert_eq!(doc.controller, did);
+            assert_eq!(doc.verification_methods.len(), 0);
+            let service = doc.services.get(0).unwrap();
+            assert_eq!(service.service_type.to_string(), handler.to_string());
+            assert_eq!(
+                service.endpoint.to_string(),
+                String::from_slice(&env, "12345").to_string()
+            );
+        });
     }
 
     #[test]
     fn test_register_method_non_admin_rejected() {
         let (env, _admin) = setup();
-        let non_admin = Address::generate(&env);
-        let method = Symbol::new(&env, "example");
-        let handler = Symbol::new(&env, "example_handler");
-        let res = DidResolver::register_did_method(&env, non_admin, method.clone(), handler);
-        assert_eq!(res, Err(DidResolverError::UnsupportedDidMethod));
-        assert!(!DidResolver::is_method_registered(&env, method));
+        with_contract(&env, || {
+            let non_admin = Address::generate(&env);
+            let method = Symbol::new(&env, "example");
+            let handler = Symbol::new(&env, "example_handler");
+            let res = DidResolver::register_did_method(&env, non_admin, method.clone(), handler);
+            assert_eq!(res, Err(DidResolverError::UnsupportedDidMethod));
+            assert!(!DidResolver::is_method_registered(&env, method));
+        });
     }
 
     #[test]
     fn test_is_method_registered_reflects_registration() {
         let (env, admin) = setup();
-        let method = Symbol::new(&env, "example");
-        let handler = Symbol::new(&env, "example_handler");
-        assert!(!DidResolver::is_method_registered(&env, method.clone()));
-        DidResolver::register_did_method(&env, admin, method.clone(), handler).unwrap();
-        assert!(DidResolver::is_method_registered(&env, method));
+        with_contract(&env, || {
+            let method = Symbol::new(&env, "example");
+            let handler = Symbol::new(&env, "example_handler");
+            assert!(!DidResolver::is_method_registered(&env, method.clone()));
+            DidResolver::register_did_method(&env, admin, method.clone(), handler).unwrap();
+            assert!(DidResolver::is_method_registered(&env, method));
+        });
     }
 
     #[test]
@@ -1114,34 +1279,38 @@ mod tests {
         // registration backing the DID is removed, so resolution must fail
         // rather than returning a stale document.
         let (env, admin) = setup();
-        let method = Symbol::new(&env, "example");
-        let handler = Symbol::new(&env, "example_handler");
-        DidResolver::register_did_method(&env, admin, method.clone(), handler).unwrap();
+        with_contract(&env, || {
+            let method = Symbol::new(&env, "example");
+            let handler = Symbol::new(&env, "example_handler");
+            DidResolver::register_did_method(&env, admin, method.clone(), handler).unwrap();
 
-        let did = String::from_slice(&env, "did:example:12345");
-        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        assert_eq!(doc.id, did);
+            let did = String::from_slice(&env, "did:example:12345");
+            let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            assert_eq!(doc.id, did);
 
-        // Deactivate: drop the cached document and the method registration.
-        DidResolver::clear_cache(&env, did.clone());
-        env.storage()
-            .persistent()
-            .remove(&DidResolverKey::MethodRegistry(method.clone()));
-        assert!(!DidResolver::is_method_registered(&env, method));
+            // Deactivate: drop the cached document and the method registration.
+            DidResolver::clear_cache(&env, did.clone());
+            env.storage()
+                .persistent()
+                .remove(&DidResolverKey::MethodRegistry(method.clone()));
+            assert!(!DidResolver::is_method_registered(&env, method));
 
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::UnsupportedDidMethod));
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::UnsupportedDidMethod));
+        });
     }
 
     #[test]
     fn test_resolve_identity_invalid_record() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let mut record = sample_record(&env, &did);
-        record.version = 0;
-        DidResolver::store_identity(&env, did.clone(), record).unwrap();
-        let res = DidResolver::resolve_identity(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let mut record = sample_record(&env, &did);
+            record.version = 0;
+            DidResolver::store_identity(&env, did.clone(), record).unwrap();
+            let res = DidResolver::resolve_identity(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     // --- Regression coverage for fuzz_create_did crash (#1196) ---
@@ -1149,100 +1318,114 @@ mod tests {
     #[test]
     fn test_fuzz_regression_oversized_method_symbol() {
         let (env, _admin) = setup();
-        // A method segment longer than a Symbol can hold must not panic.
-        let long_method = "a".repeat(64);
-        let did = String::from_slice(&env, &format!("did:{}:12345", long_method));
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            // A method segment longer than a Symbol can hold must not panic.
+            let long_method = "a".repeat(64);
+            let did = String::from_slice(&env, &format!("did:{}:12345", long_method));
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
     fn test_fuzz_regression_empty_key_payload() {
         let (env, _admin) = setup();
-        // "did:key:z" leaves an empty base58 payload after stripping 'z'.
-        let did = String::from_slice(&env, "did:key:z");
-        let res = DidResolver::resolve_did(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            // "did:key:z" leaves an empty base58 payload after stripping 'z'.
+            let did = String::from_slice(&env, "did:key:z");
+            let res = DidResolver::resolve_did(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
     fn test_fuzz_regression_invalid_soroban_address() {
         let (env, _admin) = setup();
-        // Non-address id for did:soroban must return an error, not panic.
-        let did = String::from_slice(&env, "did:soroban:not-an-address");
-        let res = DidResolver::resolve_did(&env, did);
-        assert!(res.is_err());
+        with_contract(&env, || {
+            // Non-address id for did:soroban must return an error, not panic.
+            let did = String::from_slice(&env, "did:soroban:not-an-address");
+            let res = DidResolver::resolve_did(&env, did);
+            assert!(res.is_err());
+        });
     }
 
     #[test]
     fn test_fuzz_regression_identity_empty_controller() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let mut record = sample_record(&env, &did);
-        record.controller = String::from_slice(&env, "");
-        DidResolver::store_identity(&env, did.clone(), record).unwrap();
-        let res = DidResolver::resolve_identity(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let mut record = sample_record(&env, &did);
+            record.controller = String::from_slice(&env, "");
+            DidResolver::store_identity(&env, did.clone(), record).unwrap();
+            let res = DidResolver::resolve_identity(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
     fn test_fuzz_regression_identity_timestamp_order() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let mut record = sample_record(&env, &did);
-        record.created_at = 500;
-        record.updated_at = 100;
-        DidResolver::store_identity(&env, did.clone(), record).unwrap();
-        let res = DidResolver::resolve_identity(&env, did);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let mut record = sample_record(&env, &did);
+            record.created_at = 500;
+            record.updated_at = 100;
+            DidResolver::store_identity(&env, did.clone(), record).unwrap();
+            let res = DidResolver::resolve_identity(&env, did);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 
     #[test]
     fn test_fuzz_regression_identity_empty_vm_and_service_fields() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
 
-        let mut record = sample_record(&env, &did);
-        let mut vms: Vec<VerificationMethod> = Vec::new(&env);
-        vms.push_back(VerificationMethod {
-            id: String::from_slice(&env, ""),
-            method_type: String::from_slice(&env, "Ed25519VerificationKey2020"),
-            controller: did.clone(),
-            public_key: Bytes::new(&env),
-        });
-        record.verification_methods = vms;
-        DidResolver::store_identity(&env, did.clone(), record).unwrap();
-        let res = DidResolver::resolve_identity(&env, did.clone());
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+            let mut record = sample_record(&env, &did);
+            let mut vms: Vec<VerificationMethod> = Vec::new(&env);
+            vms.push_back(VerificationMethod {
+                id: String::from_slice(&env, ""),
+                method_type: String::from_slice(&env, "Ed25519VerificationKey2020"),
+                controller: did.clone(),
+                public_key: Bytes::new(&env),
+            });
+            record.verification_methods = vms;
+            DidResolver::store_identity(&env, did.clone(), record).unwrap();
+            let res = DidResolver::resolve_identity(&env, did.clone());
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
 
-        let mut record2 = sample_record(&env, &did);
-        let mut services: Vec<Service> = Vec::new(&env);
-        services.push_back(Service {
-            id: String::from_slice(&env, "svc"),
-            service_type: String::from_slice(&env, "Messaging"),
-            endpoint: String::from_slice(&env, ""),
+            let mut record2 = sample_record(&env, &did);
+            let mut services: Vec<Service> = Vec::new(&env);
+            services.push_back(Service {
+                id: String::from_slice(&env, "svc"),
+                service_type: String::from_slice(&env, "Messaging"),
+                endpoint: String::from_slice(&env, ""),
+            });
+            record2.services = services;
+            DidResolver::store_identity(&env, did.clone(), record2).unwrap();
+            let res2 = DidResolver::resolve_identity(&env, did);
+            assert_eq!(res2, Err(DidResolverError::MalformedDid));
         });
-        record2.services = services;
-        DidResolver::store_identity(&env, did.clone(), record2).unwrap();
-        let res2 = DidResolver::resolve_identity(&env, did);
-        assert_eq!(res2, Err(DidResolverError::MalformedDid));
     }
 
     #[test]
     fn test_fuzz_regression_version_overflow() {
         let (env, _admin) = setup();
-        let did = String::from_slice(&env, "did:web:example.com");
-        let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
-        // Seed a latest version at u32::MAX so the next increment overflows.
-        let max_version = DidDocumentVersion {
-            version: u32::MAX,
-            updated_at: 0,
-            document: doc.clone(),
-        };
-        env.storage()
-            .persistent()
-            .set(&DidResolverKey::LatestVersion(did.clone()), &max_version);
-        let res = DidResolver::record_version(&env, did, doc);
-        assert_eq!(res, Err(DidResolverError::MalformedDid));
+        with_contract(&env, || {
+            let did = String::from_slice(&env, "did:web:example.com");
+            let doc = DidResolver::resolve_did(&env, did.clone()).unwrap();
+            // Seed a latest version at u32::MAX so the next increment overflows.
+            let max_version = DidDocumentVersion {
+                version: u32::MAX,
+                updated_at: 0,
+                document: doc.clone(),
+            };
+            env.storage()
+                .persistent()
+                .set(&DidResolverKey::LatestVersion(did.clone()), &max_version);
+            let res = DidResolver::record_version(&env, did, doc);
+            assert_eq!(res, Err(DidResolverError::MalformedDid));
+        });
     }
 }

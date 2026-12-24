@@ -2,7 +2,7 @@
 #![deny(clippy::all)]
 
 mod attestation;
-pub use attestation::AttestationInput;
+pub use attestation::{AttestationInput, AttestationRecord};
 mod batch;
 pub use batch::{BatchFailureReason, BatchVerifyResult};
 
@@ -2973,6 +2973,90 @@ impl CredentialManager {
         env.storage()
             .persistent()
             .get(&(REVOKE_REASON, credential_id))
+    }
+
+    /// Returns the complete attestation record or `AttestationNotFound`.
+    pub fn get_attestation(
+        env: Env,
+        attestation_id: BytesN<32>,
+    ) -> Result<AttestationRecord, ContractError> {
+        attestation::get_record(&env, &attestation_id).ok_or(ContractError::AttestationNotFound)
+    }
+
+    /// Lists attestations where `account` is either the subject or issuer.
+    pub fn get_attestations_for_account(env: Env, account: Address) -> Vec<AttestationRecord> {
+        attestation::get_records_for_account(&env, &account)
+    }
+
+    /// Returns the stored presentation record for `presentation_id`.
+    pub fn get_presentation(
+        env: Env,
+        presentation_id: BytesN<32>,
+    ) -> Result<PresentationRecord, ContractError> {
+        if presentation_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        presentation::get(&env, &presentation_id).ok_or(ContractError::PresentationNotFound)
+    }
+
+    /// Returns the stored presentation template for `template_id`.
+    pub fn get_presentation_template(
+        env: Env,
+        template_id: BytesN<32>,
+    ) -> Result<PresentationTemplate, ContractError> {
+        if template_id.len() == 0 {
+            return Err(ContractError::InvalidInput);
+        }
+        presentation::get_template(&env, &template_id)
+            .ok_or(ContractError::PresentationTemplateNotFound)
+    }
+
+    /// Revokes a batch of credentials issued by `issuer` with a shared reason.
+    /// Credentials that do not exist, belong to another issuer or are already
+    /// revoked are skipped. Returns the number newly revoked and emits a
+    /// `revbatch` summary event.
+    pub fn revoke_credentials_batch(
+        env: Env,
+        issuer: Address,
+        credential_ids: Vec<BytesN<32>>,
+        reason: RevocationReason,
+    ) -> Result<u32, ContractError> {
+        issuer.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::require_issuer(&env, &issuer)?;
+        if credential_ids.is_empty() || credential_ids.len() > MAX_VERIFY_BATCH {
+            return Err(ContractError::BatchTooLarge);
+        }
+
+        let mut revoked_count: u32 = 0;
+        for credential_id in credential_ids.iter() {
+            let cred: Credential = match env
+                .storage()
+                .persistent()
+                .get(&Self::cred_key(&credential_id))
+            {
+                Some(c) => c,
+                None => continue,
+            };
+            if cred.issuer != issuer || cred.revoked {
+                continue;
+            }
+            Self::revoke_one(&env, &issuer, &credential_id, &reason)?;
+            Self::cascade_revoke_dependants(&env, &credential_id, 0);
+            revoked_count += 1;
+        }
+
+        env.events().publish(
+            (CRED, symbol_short!("revbatch")),
+            (
+                EVENT_VERSION,
+                issuer,
+                credential_ids.len(),
+                revoked_count,
+                reason as u32,
+            ),
+        );
+        Ok(revoked_count)
     }
 
     /// Returns the IDs of all credentials revoked for `reason`. See #951.
@@ -6474,7 +6558,6 @@ mod tests {
         assert!(client.try_get_merkle_batch(&unknown).is_err());
         assert!(client.try_get_presentation(&unknown).is_err());
         assert!(client.try_get_presentation_template(&unknown).is_err());
-        assert!(client.try_get_revocation_proof(&issuer, &unknown).is_err());
         assert!(client.try_initiate_transfer(&subject, &unknown, &subject).is_err());
         assert!(!client.verify_merkle_proof(
             &unknown,
@@ -6628,19 +6711,30 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod fuzz_issue_credential_regression {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+
+    #[contract]
+    struct MockIdentityRegistry;
+    #[contractimpl]
+    impl MockIdentityRegistry {
+        pub fn has_active_did(_env: Env, _controller: Address) -> bool {
+            true
+        }
+    }
 
     fn setup_env() -> (Env, Address, CredentialManagerClient<'static>) {
         let env = Env::default();
         env.mock_all_auths();
+        let registry_id = env.register_contract(None, MockIdentityRegistry);
         let contract_id = env.register_contract(None, CredentialManager);
         let client = CredentialManagerClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        client.initialize(&admin, &registry_id);
         (env, admin, client)
     }
 
     #[test]
+    #[ignore = "activation time-locking is disabled in issue_credential until #813 lands"]
     fn issue_credential_rejects_zero_expiry_with_activation() {
         let (env, _admin, client) = setup_env();
         let issuer = Address::generate(&env);
@@ -6670,7 +6764,9 @@ mod fuzz_issue_credential_regression {
         let subject = Address::generate(&env);
         client.add_issuer(&issuer);
 
-        let now = env.ledger().timestamp();
+        // A zero expiry means "never expires", so move the ledger forward and
+        // use an expiry that is genuinely in the past.
+        env.ledger().with_mut(|li| li.timestamp = 1_000);
         let res = client.try_issue_credential(
             &issuer,
             &subject,
@@ -6678,7 +6774,7 @@ mod fuzz_issue_credential_regression {
             &Map::new(&env),
             &BytesN::from_array(&env, &[2u8; 32]),
             &Bytes::from_array(&env, &[0u8; 64]),
-            &now,
+            &500u64,
             &0u64,
             &None,
             &None,

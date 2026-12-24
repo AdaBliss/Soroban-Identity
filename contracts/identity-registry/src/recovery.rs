@@ -300,7 +300,10 @@ pub(crate) fn get_pending_signer_rotation(
 mod tests {
     use super::*;
     use crate::{IdentityRegistry, IdentityRegistryClient};
-    use soroban_sdk::{testutils::Address as _, Env, Map, Vec};
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger as _},
+        Env, Map, Vec,
+    };
     extern crate std;
 
     fn setup() -> (Env, IdentityRegistryClient<'static>) {
@@ -449,6 +452,10 @@ mod tests {
         );
     }
 
+    // Signer rotation is not exposed as a contract entry point (the guardian
+    // list is caller-supplied, so it must not be callable directly). These
+    // tests exercise the module functions inside the contract's context.
+
     #[test]
     fn test_signer_rotation_full_flow() {
         let (env, client) = setup();
@@ -464,18 +471,21 @@ mod tests {
         let mut new_signers = Vec::new(&env);
         new_signers.push_back(new_signer.clone());
 
-        client.initiate_signer_rotation(&g1, &user, &new_signers, &guardians, &2);
-        assert!(client.get_pending_signer_rotation(&user).is_some());
-
-        client.approve_signer_rotation(&g2, &user, &guardians);
+        env.as_contract(&client.address, || {
+            initiate_signer_rotation(&env, &g1, &user, new_signers.clone(), &guardians, 2).unwrap();
+            assert!(get_pending_signer_rotation(&env, &user).is_some());
+            approve_signer_rotation(&env, &g2, &user, &guardians).unwrap();
+        });
 
         env.ledger().with_mut(|li| {
             li.sequence_number += SIGNER_ROTATION_TIMELOCK_LEDGERS + 1;
         });
 
-        let applied = client.complete_signer_rotation(&user, &user, &guardians);
-        assert_eq!(applied, new_signers);
-        assert!(client.get_pending_signer_rotation(&user).is_none());
+        env.as_contract(&client.address, || {
+            let applied = complete_signer_rotation(&env, &user, &user, &guardians).unwrap();
+            assert_eq!(applied, new_signers);
+            assert!(get_pending_signer_rotation(&env, &user).is_none());
+        });
     }
 
     #[test]
@@ -491,16 +501,20 @@ mod tests {
         guardians.push_back(g2.clone());
         let new_signers = Vec::new(&env);
 
-        client.initiate_signer_rotation(&g1, &user, &new_signers, &guardians, &2);
+        env.as_contract(&client.address, || {
+            initiate_signer_rotation(&env, &g1, &user, new_signers, &guardians, 2).unwrap();
+        });
 
         env.ledger().with_mut(|li| {
             li.sequence_number += SIGNER_ROTATION_TIMELOCK_LEDGERS + 1;
         });
 
-        assert_eq!(
-            client.try_complete_signer_rotation(&user, &user, &guardians),
-            Err(Ok(crate::ContractError::InsufficientGuardianApprovals)),
-        );
+        env.as_contract(&client.address, || {
+            assert_eq!(
+                complete_signer_rotation(&env, &user, &user, &guardians),
+                Err(crate::ContractError::InsufficientGuardianApprovals),
+            );
+        });
     }
 
     #[test]
@@ -514,12 +528,13 @@ mod tests {
         guardians.push_back(g1.clone());
         let new_signers = Vec::new(&env);
 
-        client.initiate_signer_rotation(&g1, &user, &new_signers, &guardians, &1);
-
-        assert_eq!(
-            client.try_complete_signer_rotation(&user, &user, &guardians),
-            Err(Ok(crate::ContractError::SignerRotationTimelockActive)),
-        );
+        env.as_contract(&client.address, || {
+            initiate_signer_rotation(&env, &g1, &user, new_signers, &guardians, 1).unwrap();
+            assert_eq!(
+                complete_signer_rotation(&env, &user, &user, &guardians),
+                Err(crate::ContractError::SignerRotationTimelockActive),
+            );
+        });
     }
 
     #[test]
@@ -534,10 +549,12 @@ mod tests {
         guardians.push_back(g1.clone());
         let new_signers = Vec::new(&env);
 
-        assert_eq!(
-            client.try_initiate_signer_rotation(&attacker, &user, &new_signers, &guardians, &1),
-            Err(Ok(crate::ContractError::SignerRotationNotAuthorized)),
-        );
+        env.as_contract(&client.address, || {
+            assert_eq!(
+                initiate_signer_rotation(&env, &attacker, &user, new_signers, &guardians, 1),
+                Err(crate::ContractError::SignerRotationNotAuthorized),
+            );
+        });
     }
 
     #[test]
